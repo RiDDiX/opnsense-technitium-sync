@@ -1,27 +1,62 @@
 #!/usr/bin/env python3
 
 import os
+import re
 import sys
 import time
 import json
+import signal
 import logging
 import argparse
+import ipaddress
 import threading
+import urllib.parse
+from collections import deque
 from datetime import datetime, timezone
 from typing import Dict, List, Optional
 from dataclasses import dataclass, field
 import requests
+import urllib3
 from urllib3.exceptions import InsecureRequestWarning
 
-requests.packages.urllib3.disable_warnings(InsecureRequestWarning)
-
 MANAGED_COMMENT = "managed-by:opnsense-sync"
+REQUEST_TIMEOUT = (5, 30)
 
 logging.basicConfig(
     level=logging.INFO,
     format='%(asctime)s - %(levelname)s - %(message)s'
 )
+# urllib3 logs full request URLs (incl. Technitium token) at DEBUG
+logging.getLogger('urllib3').setLevel(logging.WARNING)
 log = logging.getLogger(__name__)
+
+
+class OPNsenseError(Exception):
+    pass
+
+
+class TechnitiumError(Exception):
+    pass
+
+
+def valid_ipv4(ip: str) -> bool:
+    try:
+        ipaddress.IPv4Address(ip)
+        return True
+    except ValueError:
+        return False
+
+
+def env_int(name: str, default: str, minimum: int, maximum: Optional[int] = None) -> int:
+    raw = os.getenv(name, default)
+    try:
+        value = int(raw)
+    except ValueError:
+        raise ValueError(f"{name} muss eine Ganzzahl sein (ist: '{raw}')") from None
+    if value < minimum or (maximum is not None and value > maximum):
+        limit = f"{minimum}-{maximum}" if maximum is not None else f">= {minimum}"
+        raise ValueError(f"{name} muss {limit} sein (ist: {value})")
+    return value
 
 
 @dataclass
@@ -29,10 +64,6 @@ class DnsEntry:
     hostname: str
     ip: str
     zone: str
-    
-    @property
-    def fqdn(self) -> str:
-        return f"{self.hostname}.{self.zone}"
 
 
 @dataclass
@@ -83,29 +114,29 @@ class SyncState:
 class LogBuffer(logging.Handler):
     def __init__(self, capacity=200):
         super().__init__()
-        self.capacity = capacity
-        self.buffer: List[Dict] = []
+        self.buffer: deque = deque(maxlen=capacity)
         self._lock = threading.Lock()
+        self.setFormatter(logging.Formatter())
 
     def emit(self, record):
+        message = record.getMessage()
+        if record.exc_info:
+            message += '\n' + self.formatter.formatException(record.exc_info)
         entry = {
-            'time': self.format(record),
+            'time': self.formatter.formatTime(record, '%H:%M:%S'),
             'level': record.levelname,
-            'message': record.getMessage(),
+            'message': message,
         }
         with self._lock:
             self.buffer.append(entry)
-            if len(self.buffer) > self.capacity:
-                self.buffer = self.buffer[-self.capacity:]
 
     def get_logs(self, limit: int = 100) -> List[Dict]:
         with self._lock:
-            return list(reversed(self.buffer[-limit:]))
+            return list(self.buffer)[-limit:][::-1]
 
 
 sync_state = SyncState()
 log_buffer = LogBuffer()
-log_buffer.setFormatter(logging.Formatter('%(asctime)s - %(levelname)s - %(message)s'))
 logging.getLogger().addHandler(log_buffer)
 
 
@@ -119,37 +150,38 @@ class OPNsenseAPI:
         self.verify_ssl = verify_ssl
         self.session = requests.Session()
         self.session.auth = (api_key, api_secret)
-    
+        self._last_dhcp_source = 'none'
+        self.endpoint_reached = False
+        if not verify_ssl:
+            urllib3.disable_warnings(InsecureRequestWarning)
+            log.warning("OPNsense SSL-Zertifikatsprüfung deaktiviert (OPNSENSE_VERIFY_SSL=false)")
+
+    def _request(self, method: str, path: str) -> Optional[Dict]:
+        url = f"{self.base_url}{path}"
+        try:
+            if method == "GET":
+                response = self.session.get(url, verify=self.verify_ssl, timeout=REQUEST_TIMEOUT)
+            else:
+                response = self.session.post(
+                    url, json=self.SEARCH_BODY, verify=self.verify_ssl, timeout=REQUEST_TIMEOUT
+                )
+            log.debug(f"{method} {path} -> {response.status_code}")
+            # 404: endpoint absent, 405: wrong method (_try_endpoint falls back to POST)
+            if response.status_code in (404, 405):
+                return None
+            response.raise_for_status()
+            data = response.json()
+            self.endpoint_reached = True
+            return data
+        except (requests.exceptions.RequestException, ValueError) as e:
+            raise OPNsenseError(f"OPNsense {method} {path} fehlgeschlagen: {e}") from e
+
     def _get(self, path: str) -> Optional[Dict]:
-        url = f"{self.base_url}{path}"
-        try:
-            response = self.session.get(url, verify=self.verify_ssl, timeout=30)
-            log.debug(f"GET {path} -> {response.status_code}")
-            response.raise_for_status()
-            return response.json()
-        except requests.exceptions.HTTPError as e:
-            log.debug(f"GET {path} -> {e.response.status_code}")
-            return None
-        except Exception as e:
-            log.debug(f"GET {path} -> Fehler: {e}")
-            return None
-    
+        return self._request("GET", path)
+
     def _post_search(self, path: str) -> Optional[Dict]:
-        url = f"{self.base_url}{path}"
-        try:
-            response = self.session.post(
-                url, json=self.SEARCH_BODY, verify=self.verify_ssl, timeout=30
-            )
-            log.debug(f"POST {path} -> {response.status_code}")
-            response.raise_for_status()
-            return response.json()
-        except requests.exceptions.HTTPError as e:
-            log.debug(f"POST {path} -> {e.response.status_code}")
-            return None
-        except Exception as e:
-            log.debug(f"POST {path} -> Fehler: {e}")
-            return None
-    
+        return self._request("POST", path)
+
     def _try_endpoint(self, path: str) -> Optional[Dict]:
         data = self._get(path)
         if data is not None:
@@ -251,12 +283,9 @@ class OPNsenseAPI:
             if state in ['expired', 'declined', 'released']:
                 continue
             
-            if not ip or not hostname or hostname == '*':
-                continue
-            
-            hostname = self._sanitize_hostname(hostname)
-            if hostname:
-                entries.append(DnsEntry(hostname=hostname, ip=ip, zone=''))
+            entry = self._build_entry(hostname, ip)
+            if entry:
+                entries.append(entry)
         
         if entries:
             log.info(f"KEA Leases: {len(entries)} Einträge")
@@ -276,12 +305,9 @@ class OPNsenseAPI:
             ip = self._extract_field(lease, ['address', 'ip', 'ip_address'])
             hostname = self._extract_field(lease, ['hostname', 'client_hostname', 'host'])
             
-            if not ip or not hostname or hostname == '*':
-                continue
-            
-            hostname = self._sanitize_hostname(hostname)
-            if hostname:
-                entries.append(DnsEntry(hostname=hostname, ip=ip, zone=''))
+            entry = self._build_entry(hostname, ip)
+            if entry:
+                entries.append(entry)
         
         if entries:
             log.info(f"Dnsmasq Leases: {len(entries)} Einträge")
@@ -301,12 +327,9 @@ class OPNsenseAPI:
             ip = self._extract_field(lease, ['address'])
             hostname = self._extract_field(lease, ['hostname'])
             
-            if not ip or not hostname or hostname == '*':
-                continue
-            
-            hostname = self._sanitize_hostname(hostname)
-            if hostname:
-                entries.append(DnsEntry(hostname=hostname, ip=ip, zone=''))
+            entry = self._build_entry(hostname, ip)
+            if entry:
+                entries.append(entry)
         
         if entries:
             log.info(f"ISC Leases: {len(entries)} Einträge")
@@ -337,14 +360,11 @@ class OPNsenseAPI:
         entries = []
         for res in rows:
             ip = self._extract_field(res, ['ip_address', 'address', 'ip-address'])
-            hostname = self._extract_field(res, ['hostname', 'client_hostname', 'description'])
+            hostname = self._extract_field(res, ['hostname', 'client_hostname'])
             
-            if not ip or not hostname or hostname == '*':
-                continue
-            
-            hostname = self._sanitize_hostname(hostname)
-            if hostname:
-                entries.append(DnsEntry(hostname=hostname, ip=ip, zone=''))
+            entry = self._build_entry(hostname, ip)
+            if entry:
+                entries.append(entry)
         
         if entries:
             log.info(f"KEA Reservations: {len(entries)} Einträge")
@@ -361,16 +381,19 @@ class OPNsenseAPI:
         
         entries = []
         for row in rows:
-            ip = self._extract_field(row, ['server', 'ip', 'address', 'rr'])
+            if str(row.get('enabled', '1')) == '0':
+                continue
+            rr = str(row.get('rr', '')).upper()
+            if rr and rr != 'A':
+                log.debug(f"Überspringe Host Override mit Typ {rr}: {row.get('hostname', '')}")
+                continue
+            ip = self._extract_field(row, ['server', 'ip', 'address'])
             hostname = self._extract_field(row, ['hostname', 'host', 'name'])
             domain = self._extract_field(row, ['domain', 'zone'])
             
-            if not ip or not hostname:
-                continue
-            
-            hostname = self._sanitize_hostname(hostname)
-            if hostname:
-                entries.append(DnsEntry(hostname=hostname, ip=ip, zone=domain or ''))
+            entry = self._build_entry(hostname, ip, domain)
+            if entry:
+                entries.append(entry)
         
         if entries:
             log.info(f"Unbound Host Overrides: {len(entries)} Einträge")
@@ -394,52 +417,81 @@ class OPNsenseAPI:
     
     @staticmethod
     def _sanitize_hostname(hostname: str) -> str:
-        sanitized = ''.join(c if c.isalnum() or c == '-' else '-' for c in hostname)
-        return sanitized.strip('-')[:63]
+        label = hostname.split('.')[0].lower()
+        return re.sub(r'[^a-z0-9]+', '-', label)[:63].strip('-')
+    
+    @staticmethod
+    def _build_entry(hostname: str, ip: str, zone: str = '') -> Optional[DnsEntry]:
+        if not hostname or hostname == '*':
+            return None
+        if not valid_ipv4(ip):
+            log.warning(f"Ungültige IPv4-Adresse für {hostname}: '{ip}', übersprungen")
+            return None
+        hostname = OPNsenseAPI._sanitize_hostname(hostname)
+        if not hostname:
+            return None
+        return DnsEntry(hostname=hostname, ip=ip, zone=zone)
 
 
 class TechnitiumAPI:
-    def __init__(self, url: str, token: str):
+    def __init__(self, url: str, token: str, stop: Optional[threading.Event] = None):
         self.base_url = url.rstrip('/')
         self.token = token
+        self._stop = stop
         self.session = requests.Session()
+    
+    def _mask(self, text: str) -> str:
+        for secret in (self.token, urllib.parse.quote(self.token, safe=''), urllib.parse.quote_plus(self.token)):
+            if secret:
+                text = text.replace(secret, '***')
+        return text
     
     def _api_call(self, path: str, params: Optional[Dict] = None, retries: int = 3) -> Dict:
         url = f"{self.base_url}/api{path}"
-        
-        if params is None:
-            params = {}
-        params['token'] = self.token
+        params = {**(params or {}), 'token': self.token}
         
         for attempt in range(retries):
             try:
-                response = self.session.get(url, params=params, timeout=30)
+                response = self.session.get(url, params=params, timeout=REQUEST_TIMEOUT)
                 response.raise_for_status()
                 return response.json()
-            except requests.exceptions.RequestException as e:
-                err_msg = str(e).replace(self.token, '***')
+            except (requests.exceptions.RequestException, ValueError) as e:
+                err_msg = self._mask(str(e))
+                failed = getattr(e, 'response', None)
+                if failed is not None and failed.status_code < 500:
+                    raise TechnitiumError(f"Technitium API Fehler: {err_msg}") from None
                 if attempt < retries - 1:
                     wait = 2 ** attempt
                     log.warning(f"Technitium API Fehler (Versuch {attempt + 1}/{retries}): {err_msg}, retry in {wait}s")
-                    time.sleep(wait)
+                    if self._stop is None:
+                        time.sleep(wait)
+                    elif self._stop.wait(wait):
+                        raise TechnitiumError("Abbruch angefordert")
                 else:
-                    log.error(f"Technitium API Fehler nach {retries} Versuchen: {err_msg}")
-                    return {'status': 'error', 'errorMessage': err_msg}
+                    raise TechnitiumError(f"Technitium API Fehler nach {retries} Versuchen: {err_msg}") from None
+    
+    def _api_write(self, path: str, params: Dict) -> Dict:
+        try:
+            return self._api_call(path, params)
+        except TechnitiumError as e:
+            return {'status': 'error', 'errorMessage': str(e)}
     
     def list_zones(self) -> List[Dict]:
         result = self._api_call('/zones/list')
+        if result.get('status') != 'ok':
+            raise TechnitiumError(f"Konnte Zonen nicht abrufen: {result.get('errorMessage', 'unbekannt')}")
         return result.get('response', {}).get('zones', [])
     
     def zone_exists(self, zone_name: str) -> bool:
         zones = self.list_zones()
-        return any(z.get('name') == zone_name for z in zones)
+        return any(z.get('name', '').lower() == zone_name.lower() for z in zones)
     
     def create_zone(self, zone_name: str) -> bool:
         params = {
             'zone': zone_name,
             'type': 'Primary'
         }
-        result = self._api_call('/zones/create', params)
+        result = self._api_write('/zones/create', params)
         
         if result.get('status') == 'ok':
             log.info(f"Zone {zone_name} erstellt")
@@ -452,12 +504,11 @@ class TechnitiumAPI:
         params = {'zone': zone_name, 'domain': zone_name, 'listZone': 'true'}
         result = self._api_call('/zones/records/get', params)
         
-        if result.get('status') == 'ok':
-            return result.get('response', {}).get('records', [])
-        log.warning(f"Konnte Records nicht abrufen: {result.get('errorMessage', 'unbekannt')}")
-        return []
+        if result.get('status') != 'ok':
+            raise TechnitiumError(f"Konnte Records nicht abrufen: {result.get('errorMessage', 'unbekannt')}")
+        return result.get('response', {}).get('records', [])
     
-    def get_a_records(self, zone_name: str) -> Dict[str, Dict]:
+    def get_a_records(self, zone_name: str) -> Dict[str, List[Dict]]:
         records = self.get_records(zone_name)
         a_records = {}
         zone_suffix = '.' + zone_name
@@ -477,11 +528,10 @@ class TechnitiumAPI:
             else:
                 continue
             
-            if short_name:
-                a_records[short_name] = {
-                    'ip': ip,
-                    'comments': record.get('comments', ''),
-                }
+            a_records.setdefault(short_name, []).append({
+                'ip': ip,
+                'comments': record.get('comments') or '',
+            })
         
         return a_records
     
@@ -495,16 +545,13 @@ class TechnitiumAPI:
             'zone': zone_name,
             'domain': fqdn,
             'type': record_type,
-            'ttl': ttl
+            'ttl': ttl,
+            'ipAddress': value
         }
-        if record_type in ('A', 'AAAA'):
-            params['ipAddress'] = value
-        else:
-            params['value'] = value
         if comments:
             params['comments'] = comments
         
-        result = self._api_call('/zones/records/add', params)
+        result = self._api_write('/zones/records/add', params)
         
         if result.get('status') == 'ok':
             log.debug(f"Record hinzugefügt: {name}.{zone_name} -> {value}")
@@ -530,12 +577,9 @@ class TechnitiumAPI:
             'type': record_type
         }
         if value:
-            if record_type in ('A', 'AAAA'):
-                params['ipAddress'] = value
-            else:
-                params['value'] = value
+            params['ipAddress'] = value
         
-        result = self._api_call('/zones/records/delete', params)
+        result = self._api_write('/zones/records/delete', params)
         
         if result.get('status') == 'ok':
             log.debug(f"Record gelöscht: {name}.{zone_name}")
@@ -550,24 +594,28 @@ class TechnitiumAPI:
         else:
             fqdn = zone_name
         
-        if record_type in ('A', 'AAAA') and old_value:
-            params = {
-                'zone': zone_name,
-                'domain': fqdn,
-                'type': record_type,
-                'ipAddress': old_value,
-                'newIpAddress': new_value,
-                'ttl': ttl
-            }
-            if comments:
-                params['comments'] = comments
-            result = self._api_call('/zones/records/update', params)
-            if result.get('status') == 'ok':
-                log.debug(f"Record aktualisiert: {name}.{zone_name} -> {new_value}")
-                return True
-            log.debug(f"Update API fehlgeschlagen, fallback zu delete+add: {result.get('errorMessage', '')}")
+        if not old_value:
+            log.error(f"Update ohne alte IP nicht möglich: {name}.{zone_name}")
+            return False
         
-        self.delete_record(zone_name, name, record_type, old_value)
+        params = {
+            'zone': zone_name,
+            'domain': fqdn,
+            'type': record_type,
+            'ipAddress': old_value,
+            'newIpAddress': new_value,
+            'ttl': ttl
+        }
+        if comments:
+            params['comments'] = comments
+        result = self._api_write('/zones/records/update', params)
+        if result.get('status') == 'ok':
+            log.debug(f"Record aktualisiert: {name}.{zone_name} -> {new_value}")
+            return True
+        log.warning(f"Update API fehlgeschlagen, fallback zu delete+add: {result.get('errorMessage', '')}")
+        
+        if not self.delete_record(zone_name, name, record_type, old_value):
+            return False
         return self.add_record(zone_name, name, record_type, new_value, ttl, comments)
 
 
@@ -579,33 +627,43 @@ class DNSSync:
         self.opnsense_verify_ssl = os.getenv('OPNSENSE_VERIFY_SSL', 'false').lower() == 'true'
         self.technitium_url = os.getenv('TECHNITIUM_URL', 'http://technitium.home.arpa:5380')
         self.technitium_token = os.getenv('TECHNITIUM_TOKEN', '')
-        self.dns_zone = os.getenv('DNS_ZONE', 'home.arpa')
-        self.sync_interval = int(os.getenv('SYNC_INTERVAL_MINUTES', '5'))
+        self.dns_zone = os.getenv('DNS_ZONE', 'home.arpa').strip().strip('.').lower()
         self.log_level = os.getenv('LOG_LEVEL', 'INFO')
         self.static_entries_str = os.getenv('STATIC_ENTRIES', '')
         self.dashboard_enabled = os.getenv('DASHBOARD_ENABLED', 'true').lower() == 'true'
-        self.dashboard_port = int(os.getenv('DASHBOARD_PORT', '8099'))
+        self.sync_interval = 5
+        self.dashboard_port = 8099
         
-        logging.getLogger().setLevel(getattr(logging, self.log_level.upper()))
+        level = logging.getLevelName(self.log_level.upper())
+        if not isinstance(level, int):
+            log.warning(f"Unbekanntes LOG_LEVEL '{self.log_level}', verwende INFO")
+            level = logging.INFO
+        logging.getLogger().setLevel(level)
         
         sync_state.opnsense_url = self.opnsense_url
         sync_state.technitium_url = self.technitium_url
         sync_state.dns_zone = self.dns_zone
-        sync_state.sync_interval = self.sync_interval
         sync_state.uptime_start = datetime.now(timezone.utc).isoformat()
         
         self.opnsense = None
         self.technitium = None
+        self._stop = threading.Event()
     
-    def validate_config(self):
-        if not self.opnsense_key or not self.opnsense_secret:
-            log.error("OPNSENSE_API_KEY und OPNSENSE_API_SECRET müssen gesetzt sein")
+    def validate_config(self, discover: bool = False) -> bool:
+        if not self.opnsense_url or not self.opnsense_key or not self.opnsense_secret:
+            log.error("OPNSENSE_URL, OPNSENSE_API_KEY und OPNSENSE_API_SECRET müssen gesetzt sein")
             return False
+        
+        if discover:
+            return True
         
         if not self.technitium_token:
             log.error("TECHNITIUM_TOKEN muss gesetzt sein")
             return False
         
+        self.sync_interval = env_int('SYNC_INTERVAL_MINUTES', '5', 1)
+        self.dashboard_port = env_int('DASHBOARD_PORT', '8099', 1, 65535)
+        sync_state.sync_interval = self.sync_interval
         return True
     
     def initialize(self):
@@ -617,7 +675,8 @@ class DNSSync:
         )
         self.technitium = TechnitiumAPI(
             self.technitium_url,
-            self.technitium_token
+            self.technitium_token,
+            stop=self._stop
         )
     
     def parse_static_entries(self) -> List[DnsEntry]:
@@ -629,15 +688,9 @@ class DNSSync:
             entry = entry.strip()
             if '=' in entry:
                 hostname, ip = entry.split('=', 1)
-                hostname = hostname.strip().lower()
-                ip = ip.strip()
-                
-                if hostname and ip:
-                    entries.append(DnsEntry(
-                        hostname=hostname,
-                        ip=ip,
-                        zone=''
-                    ))
+                dns_entry = OPNsenseAPI._build_entry(hostname.strip(), ip.strip())
+                if dns_entry:
+                    entries.append(dns_entry)
         
         return entries
     
@@ -645,22 +698,30 @@ class DNSSync:
         log.info(f"=== Sync Start === Zone: {self.dns_zone}")
         
         try:
+            self.opnsense.endpoint_reached = False
             dhcp_entries = self.opnsense.get_dhcp_leases()
             static_mappings = self.opnsense.get_static_mappings()
             manual_entries = self.parse_static_entries()
             
-            if dhcp_entries:
-                with sync_state._lock:
-                    sync_state.dhcp_source = getattr(self.opnsense, '_last_dhcp_source', 'unknown')
+            with sync_state._lock:
+                sync_state.dhcp_source = self.opnsense._last_dhcp_source
             
             all_entries = {}
             for entry in dhcp_entries + static_mappings + manual_entries:
+                if entry.zone and entry.zone.rstrip('.') != self.dns_zone:
+                    log.debug(f"Überspringe {entry.hostname}.{entry.zone} (andere Zone)")
+                    continue
+                previous = all_entries.get(entry.hostname)
+                if previous and previous.ip != entry.ip:
+                    log.warning(f"Hostname-Kollision: {entry.hostname} ({previous.ip} / {entry.ip}), verwende {entry.ip}")
                 all_entries[entry.hostname] = entry
             
             entries = list(all_entries.values())
             log.info(f"Gesamt: {len(entries)} eindeutige Einträge")
             
             fetch_empty = not dhcp_entries and not static_mappings
+            if fetch_empty and not self.opnsense.endpoint_reached:
+                raise OPNsenseError("Kein OPNsense-API-Endpunkt erreichbar (alle 404), OPNSENSE_URL prüfen")
             
             if not entries:
                 if fetch_empty:
@@ -671,6 +732,10 @@ class DNSSync:
                     sync_state.last_sync = datetime.now(timezone.utc).isoformat()
                     sync_state.last_sync_success = True
                     sync_state.sync_count += 1
+                    sync_state.last_error = None
+                    sync_state.records_added = 0
+                    sync_state.records_updated = 0
+                    sync_state.records_deleted = 0
                     sync_state.total_records = 0
                     sync_state.current_entries = []
                 return True
@@ -678,27 +743,36 @@ class DNSSync:
             if not self.technitium.zone_exists(self.dns_zone):
                 log.info(f"Zone {self.dns_zone} existiert nicht, erstelle...")
                 if not self.technitium.create_zone(self.dns_zone):
-                    return False
+                    raise TechnitiumError(f"Zone {self.dns_zone} konnte nicht angelegt werden")
             
             current_records = self.technitium.get_a_records(self.dns_zone)
             log.info(f"Technitium: {len(current_records)} existierende A-Records")
+            
+            multi_records = {h for h, recs in current_records.items() if len(recs) > 1}
+            for hostname in sorted(multi_records):
+                log.warning(f"Mehrere A-Records für {hostname}.{self.dns_zone}, übersprungen")
+            current = {h: recs[0] for h, recs in current_records.items() if h not in multi_records}
             
             desired_records = {e.hostname: e.ip for e in entries}
             to_add, to_update, to_delete = [], [], []
             
             for hostname, ip in desired_records.items():
-                if hostname not in current_records:
+                if hostname in multi_records:
+                    continue
+                rec = current.get(hostname)
+                if rec is None:
                     to_add.append((hostname, ip))
-                elif current_records[hostname]['ip'] != ip:
-                    to_update.append((hostname, ip, current_records[hostname]['ip']))
+                elif rec['ip'] != ip:
+                    if MANAGED_COMMENT not in rec.get('comments', ''):
+                        log.warning(f"Record {hostname}.{self.dns_zone} nicht verwaltet, übersprungen")
+                        continue
+                    to_update.append((hostname, ip, rec['ip']))
             
             if fetch_empty:
                 log.warning("OPNsense-Abfrage leer, überspringe Löschungen")
             else:
-                opnsense_hostnames = set(desired_records.keys())
-                manual_hostnames = {e.hostname for e in manual_entries}
-                for hostname, rec in current_records.items():
-                    if hostname in opnsense_hostnames or hostname in manual_hostnames:
+                for hostname, rec in current.items():
+                    if hostname in desired_records:
                         continue
                     if hostname in ('@', 'ns', 'www', 'mail'):
                         continue
@@ -748,7 +822,13 @@ class DNSSync:
             return errors == 0
             
         except Exception as e:
-            log.exception(f"Sync fehlgeschlagen: {e}")
+            if self._stop.is_set():
+                log.info("Sync abgebrochen (Stop angefordert)")
+                return False
+            if isinstance(e, (OPNsenseError, TechnitiumError)):
+                log.error(f"Sync abgebrochen, Abfrage fehlgeschlagen: {e}")
+            else:
+                log.exception(f"Sync fehlgeschlagen: {e}")
             with sync_state._lock:
                 sync_state.last_sync = datetime.now(timezone.utc).isoformat()
                 sync_state.last_sync_success = False
@@ -757,7 +837,12 @@ class DNSSync:
             return False
     
     def run(self, once: bool = False, discover: bool = False):
-        if not self.validate_config():
+        try:
+            valid = self.validate_config(discover)
+        except ValueError as e:
+            log.error(str(e))
+            valid = False
+        if not valid:
             sys.exit(1)
         
         self.initialize()
@@ -775,7 +860,7 @@ class DNSSync:
         if self.dashboard_enabled:
             dashboard_thread = threading.Thread(
                 target=start_dashboard,
-                args=(self.dashboard_port,),
+                args=(self.dashboard_port, self.sync_interval),
                 daemon=True
             )
             dashboard_thread.start()
@@ -783,10 +868,14 @@ class DNSSync:
         
         log.info(f"DNS Sync gestartet - Intervall: {self.sync_interval} Minuten")
         
-        while True:
+        for sig in (signal.SIGTERM, signal.SIGINT):
+            signal.signal(sig, lambda *_: self._stop.set())
+        
+        while not self._stop.is_set():
             success = self.sync()
+            wait = self.sync_interval * 60 if success else 60
             
-            next_time = datetime.now(timezone.utc).timestamp() + (self.sync_interval * 60)
+            next_time = datetime.now(timezone.utc).timestamp() + wait
             with sync_state._lock:
                 sync_state.next_sync = datetime.fromtimestamp(next_time, tz=timezone.utc).isoformat()
             
@@ -794,15 +883,15 @@ class DNSSync:
                 log.info(f"Nächster Sync in {self.sync_interval} Minuten...")
             else:
                 log.warning("Sync fehlgeschlagen, retry in 1 Minute...")
-                time.sleep(60)
-                continue
             
-            time.sleep(self.sync_interval * 60)
+            self._stop.wait(wait)
+        
+        log.info("DNS Sync beendet")
 
 
 # --- Dashboard ---
 
-def create_dashboard_app():
+def create_dashboard_app(sync_interval: int):
     from flask import Flask, jsonify, Response, send_file
     
     app = Flask(__name__)
@@ -833,14 +922,27 @@ def create_dashboard_app():
     
     @app.route('/health')
     def health():
+        with sync_state._lock:
+            last_sync = sync_state.last_sync
+            success = sync_state.last_sync_success
+        if last_sync is None:
+            return jsonify({'status': 'ok'})
+        if not success:
+            return jsonify({'status': 'error', 'reason': 'last sync failed'}), 503
+        age = (datetime.now(timezone.utc) - datetime.fromisoformat(last_sync)).total_seconds()
+        if age > 3 * sync_interval * 60:
+            return jsonify({'status': 'error', 'reason': 'last sync stale'}), 503
         return jsonify({'status': 'ok'})
     
     return app
 
 
-def start_dashboard(port):
-    app = create_dashboard_app()
-    app.run(host='0.0.0.0', port=port, threaded=True)
+def start_dashboard(port, sync_interval):
+    try:
+        app = create_dashboard_app(sync_interval)
+        app.run(host='0.0.0.0', port=port, threaded=True)
+    except Exception as e:
+        log.error(f"Dashboard fehlgeschlagen: {e}")
 
 
 def get_dashboard_html():
@@ -1121,8 +1223,8 @@ def get_dashboard_html():
             const tbody = document.getElementById('records-table');
             const filtered = entries.filter(e =>
                 !searchFilter ||
-                e.hostname.toLowerCase().includes(searchFilter) ||
-                e.ip.includes(searchFilter) ||
+                (e.hostname || '').toLowerCase().includes(searchFilter) ||
+                (e.ip || '').includes(searchFilter) ||
                 (e.fqdn && e.fqdn.toLowerCase().includes(searchFilter))
             );
             const sorted = sortEntries(filtered);
@@ -1161,7 +1263,7 @@ def get_dashboard_html():
             }
             container.innerHTML = filtered.map(l => {
                 const badge = LEVEL_BADGE[l.level] || LEVEL_BADGE['INFO'];
-                const ts = l.time ? l.time.split(' - ')[0].split(',')[0].split(' ').pop() || '' : '';
+                const ts = l.time || '';
                 return `<div class="log-line flex items-start gap-2 px-2 py-0.5 rounded hover:bg-slate-800/40">
                     <span class="shrink-0 text-[9px] text-slate-600 font-mono w-16 text-right pt-0.5">${esc(ts)}</span>
                     <span class="shrink-0 px-1.5 py-0 rounded text-[9px] font-medium ${badge}">${l.level.slice(0,4)}</span>

@@ -120,6 +120,10 @@ There's a built-in web dashboard at `http://<host>:8099` that shows:
 
 It's read-only and refreshes every 15 seconds. Disable with `DASHBOARD_ENABLED=false`.
 
+The dashboard has no authentication and binds to all interfaces, so only expose it on a trusted network.
+
+`/health` returns `503` if the last sync failed or no sync has succeeded for 3 sync intervals, otherwise `200`. The Docker healthcheck uses it.
+
 Note: The dashboard loads Tailwind CSS from CDN, so the browser needs internet access.
 
 ## Usage
@@ -151,7 +155,14 @@ Every `SYNC_INTERVAL_MINUTES` the script:
 3. Diffs against existing Technitium records
 4. Adds/updates/deletes as needed
 
-**Safe deletion:** Only records tagged with the `managed-by:opnsense-sync` comment are eligible for deletion. Manually created records in Technitium are never touched. If the OPNsense fetch returns empty (e.g. API down), all deletions are skipped as a fail-safe.
+**Safe deletion:** Only records tagged with the `managed-by:opnsense-sync` comment are eligible for deletion. Manually created records in Technitium are never updated or deleted. If the OPNsense fetch returns empty (e.g. API down), all deletions are skipped as a fail-safe.
+
+## Tests
+
+```bash
+pip install -r requirements.txt
+python -m unittest test_sync
+```
 
 ## Troubleshooting
 
