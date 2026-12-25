@@ -127,8 +127,6 @@ The dashboard has no authentication and binds to all interfaces, so only expose 
 
 `/health` returns `503` if the last sync failed or no sync has succeeded for 3 sync intervals, otherwise `200`. The Docker healthcheck uses it.
 
-Note: The dashboard loads Tailwind CSS from CDN, so the browser needs internet access.
-
 ## Usage
 
 ```bash

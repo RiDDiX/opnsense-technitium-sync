@@ -560,7 +560,9 @@ class TestDashboard(unittest.TestCase):
         self.client = create_dashboard_app(5).test_client()
 
     def test_pages(self):
-        self.assertEqual(self.client.get('/').status_code, 200)
+        page = self.client.get('/')
+        self.assertEqual(page.status_code, 200)
+        self.assertNotIn('<script src', page.text)  # must work without internet
         logging.getLogger().handle(logging.makeLogRecord({'msg': 'boom', 'levelname': 'ERROR', 'levelno': logging.ERROR}))
         entry = self.client.get('/api/logs').get_json()[0]
         self.assertEqual((entry['level'], entry['message']), ('ERROR', 'boom'))
