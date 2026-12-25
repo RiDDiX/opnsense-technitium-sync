@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 
+import json
 import logging
 import sys
 import threading
@@ -114,30 +115,10 @@ class TestTechnitiumUpdateRecord(unittest.TestCase):
             'comments': MANAGED_COMMENT,
         })
 
-    @patch.object(TechnitiumAPI, '_api_call')
-    def test_update_fallback_on_native_fail(self, mock_call):
-        mock_call.side_effect = [
-            {'status': 'error', 'errorMessage': 'fail'},
-            {'status': 'ok'},
-            {'status': 'ok'},
-        ]
-        result = self.api.update_record(
-            'home.arpa', 'printer', 'A', '192.168.1.51',
-            old_value='192.168.1.50', comments=MANAGED_COMMENT
-        )
-        self.assertTrue(result)
-        self.assertEqual(mock_call.call_count, 3)
-
-    @patch.object(TechnitiumAPI, '_api_call')
-    def test_update_fallback_delete_fails_skips_add(self, mock_call):
-        mock_call.side_effect = [
-            {'status': 'error', 'errorMessage': 'fail'},
-            {'status': 'error', 'errorMessage': 'fail'},
-        ]
-        result = self.api.update_record('home.arpa', 'printer', 'A', '192.168.1.51', old_value='192.168.1.50')
-        self.assertFalse(result)
-        self.assertEqual([c.args[0] for c in mock_call.call_args_list],
-                         ['/zones/records/update', '/zones/records/delete'])
+    @patch.object(TechnitiumAPI, '_api_call', return_value={'status': 'error', 'errorMessage': 'fail'})
+    def test_failed_update_keeps_old_record(self, mock_call):
+        self.assertFalse(self.api.update_record('home.arpa', 'printer', 'A', '192.168.1.51', old_value='192.168.1.50'))
+        mock_call.assert_called_once()
 
     @patch.object(TechnitiumAPI, '_api_call')
     def test_update_without_old_value_refused(self, mock_call):
@@ -340,39 +321,27 @@ class TestUpdatePassesOldIP(unittest.TestCase):
 class TestTokenMasking(unittest.TestCase):
     """Verify token is not leaked in error messages."""
 
-    def test_api_call_masks_token_in_error(self):
-        api = TechnitiumAPI('http://technitium.test', 'super-secret-token')
-        error = requests.exceptions.ConnectionError('failed: /api/zones/list?token=super-secret-token')
-        with patch.object(api.session, 'get', side_effect=error):
-            with self.assertRaises(TechnitiumError) as ctx:
-                api._api_call('/zones/list', retries=1)
-        self.assertNotIn('super-secret-token', str(ctx.exception))
-        self.assertIsNone(ctx.exception.__cause__)
-
-    def test_4xx_not_retried_and_encoded_token_masked(self):
-        api = TechnitiumAPI('http://technitium.test', 'a+b/c')
-        response = make_response(400, 'http://technitium.test/api/zones/list?token=a%2Bb%2Fc')
-        with patch.object(api.session, 'get', return_value=response) as mock_get, \
-             patch('sync.time.sleep') as mock_sleep:
-            with self.assertRaises(TechnitiumError) as ctx:
-                api._api_call('/zones/list')
-        self.assertEqual(mock_get.call_count, 1)
-        mock_sleep.assert_not_called()
-        self.assertNotIn('a%2Bb%2Fc', str(ctx.exception))
-        self.assertIn('***', str(ctx.exception))
+    def test_token_not_in_url_and_4xx_not_retried(self):
+        api = TechnitiumAPI('http://technitium.test', 'secret-token')
+        with patch.object(api.session, 'post', return_value=make_response(400)) as mock_post, \
+             self.assertRaises(TechnitiumError):
+            api._api_call('/zones/list')
+        self.assertEqual(mock_post.call_count, 1)
+        self.assertEqual(mock_post.call_args.args, ('http://technitium.test/api/zones/list',))
+        self.assertEqual(mock_post.call_args.kwargs['data'], {'token': 'secret-token'})
 
     def test_stop_event_aborts_backoff(self):
         stop = threading.Event()
         stop.set()
         api = TechnitiumAPI('http://technitium.test', 'tok', stop=stop)
-        with patch.object(api.session, 'get', return_value=make_response(500)) as mock_get:
+        with patch.object(api.session, 'post', return_value=make_response(500)) as mock_get:
             with self.assertRaisesRegex(TechnitiumError, 'Abbruch'):
                 api._api_call('/zones/list', retries=3)
         self.assertEqual(mock_get.call_count, 1)
 
     def test_5xx_retried(self):
         api = TechnitiumAPI('http://technitium.test', 'tok')
-        with patch.object(api.session, 'get', return_value=make_response(500)) as mock_get, \
+        with patch.object(api.session, 'post', return_value=make_response(500)) as mock_get, \
              patch('sync.time.sleep'):
             with self.assertRaises(TechnitiumError):
                 api._api_call('/zones/list', retries=3)
@@ -381,24 +350,92 @@ class TestTokenMasking(unittest.TestCase):
     def test_params_not_mutated(self):
         api = TechnitiumAPI('http://technitium.test', 'tok')
         params = {'zone': 'home.arpa'}
-        with patch.object(api.session, 'get', return_value=make_response(200)):
+        with patch.object(api.session, 'post', return_value=make_response(200)):
             api._api_call('/zones/list', params)
         self.assertEqual(params, {'zone': 'home.arpa'})
 
-    def test_mutation_returns_false_on_transport_error(self):
+    def test_mutation_raises_on_transport_error(self):
         api = TechnitiumAPI('http://technitium.test', 'tok')
-        with patch.object(api, '_api_call', side_effect=TechnitiumError('down')):
-            self.assertFalse(api.delete_record('home.arpa', 'x', 'A', '10.0.0.1'))
+        with patch.object(api, '_api_call', side_effect=TechnitiumError('down')), self.assertRaises(TechnitiumError):
+            api.delete_record('home.arpa', 'x', 'A', '10.0.0.1')
 
 
-class TestDnsmasqEndpoint(unittest.TestCase):
-    """Verify Dnsmasq uses corrected endpoint path."""
+class TestOPNsenseRows(unittest.TestCase):
+    """Rows and paths as the OPNsense controllers send them."""
 
-    def test_dnsmasq_endpoint_path(self):
-        api = OPNsenseAPI('https://test', 'key', 'secret')
-        with patch.object(api, '_try_endpoint', return_value=None) as mock_try:
-            api._get_dnsmasq_leases()
-            mock_try.assert_called_once_with('/api/dnsmasq/leases/search')
+    OLD, LATER = 1700000000, 4102444800
+
+    def fetch(self, methods, replies):
+        api = OPNsenseAPI('https://opnsense.test', 'key', 'secret', verify_ssl=True)
+
+        def reply(url, **_):
+            rows = replies.get(url.removeprefix('https://opnsense.test'))
+            response = make_response(404 if rows is None else 200)
+            response._content = json.dumps(rows if isinstance(rows, dict) else {'rows': rows}).encode()
+            return response
+        api.session.get = api.session.post = reply
+        api.session.request = lambda method, url, **_: reply(url)
+        return [getattr(api, m)() for m in methods][-1], api
+
+    def test_active_leases_of_each_server(self):
+        for source, path, live, gone in (
+            ('KEA', '/api/kea/leases4/search', {'state': 0, 'expire': self.LATER}, {'state': 0, 'expire': self.OLD}),
+            # up to 26.1.5 every value is text and a disabled Kea still returns its old leases
+            ('KEA', '/api/kea/leases4/search', {'state': '0', 'expire': str(self.LATER)}, {'state': '0', 'expire': str(self.OLD)}),
+            ('Dnsmasq', '/api/dnsmasq/leases/search', {'expire': 0}, {'hostname': '*'}),
+            # a disabled Dnsmasq keeps its lease file, too
+            ('Dnsmasq', '/api/dnsmasq/leases/search', {'expire': self.LATER}, {'expire': self.OLD}),
+            ('ISC', '/api/dhcpv4/leases/searchLease', {'status': 'offline'}, {'hostname': ''}),
+        ):
+            with self.subTest(source, live=live, gone=gone):
+                entries, api = self.fetch(['get_dhcp_leases'], {path: [
+                    {'address': '10.0.0.1', 'hostname': 'live', **live}, {'address': '10.0.0.2', 'hostname': 'gone', **gone}]})
+                self.assertEqual(entries, [DnsEntry('live', '10.0.0.1', '')])
+                self.assertEqual((api._last_dhcp_source, api.endpoint_reached), (source, True))
+
+    def test_servers_are_added_up(self):
+        entries, api = self.fetch(['get_dhcp_leases'], {
+            '/api/kea/leases4/search': [{'address': '10.0.0.1', 'hostname': 'laptop', 'expire': self.LATER}],
+            '/api/dnsmasq/leases/search': [{'address': '10.0.50.1', 'hostname': 'camera', 'expire': self.LATER}],
+            '/api/dhcpv4/leases/searchLease': [{'address': '10.0.60.1', 'hostname': 'tv'}]})
+        self.assertEqual([e.hostname for e in entries], ['tv', 'camera', 'laptop'])
+        self.assertEqual(api._last_dhcp_source, 'KEA + Dnsmasq + ISC')
+
+    def test_static_mappings(self):
+        replies = {
+            '/api/kea/dhcpv4/search_reservation': [
+                {'ip_address': '10.0.0.3', 'hostname': 'printer'}, {'ip_address': '', 'hostname': 'no-fixed-address'}],
+            '/api/unbound/settings/search_host_override': [
+                {'enabled': '1', 'hostname': 'nas', 'domain': 'home.arpa', 'rr': 'A (IPv4 address)', 'server': '10.0.0.4'},
+                {'enabled': '1', 'hostname': 'nas.lab', 'domain': 'home.arpa', 'rr': 'A', 'server': '10.0.0.5'}],
+        }
+        printer, nas = DnsEntry('printer', '10.0.0.3', ''), DnsEntry('nas', '10.0.0.4', 'home.arpa')
+        self.assertEqual(self.fetch(['get_static_mappings'], replies)[0], [printer, nas])
+        # Kea is off, its reservations are only left-over config
+        replies['/api/kea/dhcpv4/get'] = {'dhcpv4': {'general': {'enabled': '0'}}}
+        self.assertEqual(self.fetch(['get_static_mappings'], replies)[0], [nas])
+
+    def test_kea_newest_lease_wins(self):
+        entries, _ = self.fetch(['get_dhcp_leases'], {'/api/kea/leases4/search': [
+            {'address': '10.0.10.5', 'hostname': 'laptop', 'valid_lifetime': 600, 'expire': self.LATER + 500},
+            {'address': '10.0.20.5', 'hostname': 'laptop', 'valid_lifetime': 86400, 'expire': self.LATER + 80000}]})
+        self.assertEqual([e.ip for e in entries], ['10.0.20.5', '10.0.10.5'])
+
+    def test_reserved_host_keeps_its_name(self):
+        for yes, no in (('1', '0'), ('hwaddr', ''), (['hwaddr'], [])):
+            with self.assertNoLogs('sync', 'WARNING'):
+                entries, _ = self.fetch(['get_dhcp_leases'], {'/api/dnsmasq/leases/search': [
+                    {'address': '10.0.0.10', 'hostname': 'nas', 'expire': self.LATER, 'is_reserved': yes},
+                    {'address': '10.0.0.150', 'hostname': 'nas-', 'expire': self.LATER + 9, 'is_reserved': no},
+                    {'address': 'fd00::5', 'hostname': 'nas', 'expire': self.LATER, 'is_reserved': yes}]})
+            self.assertEqual([e.ip for e in entries], ['10.0.0.150', '10.0.0.10'])
+
+    def test_isc_order(self):
+        entries, _ = self.fetch(['get_dhcp_leases'], {'/api/dhcpv4/leases/searchLease': [
+            {'address': '10.0.0.5', 'hostname': 'nas', 'type': 'static', 'starts': ''},
+            {'address': '10.0.0.20', 'hostname': 'nas', 'type': 'dynamic', 'starts': '2026/12/25 09:00:00'},
+            {'address': '10.0.0.150', 'hostname': 'nas', 'type': 'dynamic', 'starts': '2026/12/25 08:00:00'}]})
+        self.assertEqual([e.ip for e in entries], ['10.0.0.150', '10.0.0.20', '10.0.0.5'])
 
 
 class TestOPNsenseErrors(unittest.TestCase):
@@ -409,17 +446,18 @@ class TestOPNsenseErrors(unittest.TestCase):
 
     def test_get_404_returns_none(self):
         with patch.object(self.api.session, 'get', return_value=make_response(404)):
-            self.assertIsNone(self.api._get('/api/kea/leases/search'))
+            self.assertIsNone(self.api._get('/api/kea/leases4/search'))
 
-    def test_get_401_raises(self):
-        with patch.object(self.api.session, 'get', return_value=make_response(401)):
-            with self.assertRaises(OPNsenseError):
-                self.api._get('/api/kea/leases/search')
+    def test_get_401_403_raises(self):
+        for status in (401, 403):
+            with patch.object(self.api.session, 'get', return_value=make_response(status)):
+                with self.assertRaises(OPNsenseError):
+                    self.api._get('/api/kea/leases4/search')
 
     def test_get_timeout_raises(self):
         with patch.object(self.api.session, 'get', side_effect=requests.exceptions.Timeout('timeout')):
             with self.assertRaises(OPNsenseError):
-                self.api._get('/api/kea/leases/search')
+                self.api._get('/api/kea/leases4/search')
 
     def test_post_5xx_raises(self):
         with patch.object(self.api.session, 'post', return_value=make_response(500)):
@@ -469,13 +507,16 @@ class TestHostnameAndIP(unittest.TestCase):
             self.assertFalse(valid_ipv4(ip), ip)
 
     def test_parse_static_entries_validates(self):
-        env = {**ENV, 'STATIC_ENTRIES': 'nas=192.168.1.10, bad=999.1.1.1,v6=fe80::1,My_Host.lan=10.0.0.5,___=10.0.0.6'}
+        env = {**ENV, 'STATIC_ENTRIES': 'NAS.home.arpa.=192.168.1.10, bad=999.1.1.1,v6=fe80::1,printer 10.0.0.7,,my printer=10.0.0.7,küche=10.0.0.7,.=10.0.0.7,*=10.0.0.5,@=10.0.0.5,.web_1.my-apps=10.0.0.6'}
         with patch.dict('os.environ', env):
             syncer = DNSSync()
-        self.assertEqual(syncer.parse_static_entries(), [
-            DnsEntry('nas', '192.168.1.10', ''),
-            DnsEntry('my-host', '10.0.0.5', ''),
+        with self.assertLogs('sync', 'WARNING') as logs:
+            entries = syncer.parse_static_entries()
+        self.assertEqual(entries, [
+            DnsEntry('nas', '192.168.1.10', ''), DnsEntry('*', '10.0.0.5', ''),
+            DnsEntry('@', '10.0.0.5', ''), DnsEntry('web_1.my-apps', '10.0.0.6', ''),
         ])
+        self.assertEqual(len(logs.records), 6)
 
 
 class TestConfig(unittest.TestCase):
@@ -572,6 +613,67 @@ class TestSyncSafety(SyncTestBase):
         self.assertEqual([c.args[0] for c in mock_call.call_args_list],
                          ['/zones/list', '/zones/records/get'])
 
+    def test_no_leases_delete_nothing(self):
+        self.syncer.static_entries_str = 'nas=192.168.1.10'
+        self.opn.get_static_mappings.side_effect = mark_reached(self.opn, [DnsEntry('fw', '10.0.0.254', '')])
+        self.tech.get_a_records.return_value = {'old': [{'ip': '10.0.0.1', 'comments': MANAGED_COMMENT}]}
+        self.assertTrue(self.syncer.sync())
+        self.tech.delete_record.assert_not_called()
+        self.assertEqual(self.tech.add_record.call_count, 2)
+
+    def test_only_managed_names_deleted(self):
+        self.opn.get_dhcp_leases.return_value = [DnsEntry('nas', '10.0.0.9', '')]
+        managed = [{'ip': '10.0.0.9', 'comments': MANAGED_COMMENT}]
+        self.tech.get_a_records.return_value = {
+            'nas': managed, 'mail': managed, '@': [{'ip': '10.0.0.1', 'comments': ''}], 'ns': [{'ip': '10.0.0.1', 'comments': ''}]}
+        self.syncer.sync()
+        self.tech.delete_record.assert_called_once_with('home.arpa', 'mail', 'A', '10.0.0.9')
+
+    def test_wpad_from_lease_ignored(self):
+        self.opn.get_dhcp_leases.return_value = [DnsEntry('wpad', '10.0.0.66', '')]
+        self.syncer.sync()
+        self.tech.add_record.assert_not_called()
+
+    def test_cname_counts_as_unmanaged(self):
+        api = TechnitiumAPI('http://localhost:5380', 'tok')
+        with patch.object(api, 'get_records', return_value=[
+                {'type': 'CNAME', 'name': 'nas.home.arpa', 'rData': {'cname': 'server.home.arpa'}}]):
+            self.tech.get_a_records.return_value = api.get_a_records('home.arpa')
+        self.opn.get_dhcp_leases.return_value = [DnsEntry('nas', '10.0.0.5', '')]
+        self.assertTrue(self.syncer.sync())
+        self.assert_no_mutations()
+        self.assertEqual(sync_state.current_entries, [])
+
+    def test_update_keeps_note(self):
+        note = MANAGED_COMMENT + ' - work phone'
+        self.opn.get_dhcp_leases.return_value = [DnsEntry('phone', '10.0.0.21', '')]
+        self.tech.get_a_records.return_value = {'phone': [{'ip': '10.0.0.20', 'comments': note}]}
+        self.syncer.sync()
+        self.tech.update_record.assert_called_once_with('home.arpa', 'phone', 'A', '10.0.0.21', old_value='10.0.0.20', comments=note)
+
+    def test_collision_manual_beats_static_beats_dhcp(self):
+        self.opn.get_dhcp_leases.return_value = [DnsEntry('a', '10.0.0.1', ''), DnsEntry('b', '10.0.0.1', '')]
+        self.opn.get_static_mappings.side_effect = mark_reached(
+            self.opn, [DnsEntry('a', '10.0.0.2', ''), DnsEntry('b', '10.0.0.2', '')])
+        self.syncer.static_entries_str = 'b=10.0.0.3'
+        self.syncer.sync()
+        self.assertEqual({(e['hostname'], e['ip']) for e in sync_state.current_entries},
+                         {('a', '10.0.0.2'), ('b', '10.0.0.3')})
+
+    def test_failed_writes_reported(self):
+        self.opn.get_dhcp_leases.return_value = [DnsEntry('new', '10.0.0.1', ''), DnsEntry('moved', '10.0.0.2', '')]
+        self.tech.get_a_records.return_value = {
+            'moved': [{'ip': '10.0.0.8', 'comments': MANAGED_COMMENT}],
+            'old': [{'ip': '10.0.0.9', 'comments': MANAGED_COMMENT}],
+        }
+        for name in ('add_record', 'update_record', 'delete_record'):
+            getattr(self.tech, name).return_value = False
+        before = sync_state.error_count
+        self.assertFalse(self.syncer.sync())
+        self.assertFalse(sync_state.last_sync_success)
+        self.assertEqual(sync_state.error_count, before + 3)
+        self.assertIn('3', sync_state.last_error)
+
     def test_unmanaged_record_not_updated(self):
         self.opn.get_dhcp_leases.return_value = [DnsEntry('printer', '192.168.1.51', '')]
         self.tech.get_a_records.return_value = {'printer': [{'ip': '192.168.1.50', 'comments': ''}]}
@@ -627,6 +729,7 @@ class TestSyncSafety(SyncTestBase):
 
     def test_foreign_zone_entries_skipped(self):
         self.opn.get_static_mappings.side_effect = mark_reached(self.opn, [DnsEntry('other', '10.0.0.1', 'other.lan')])
+        self.tech.get_a_records.return_value = {'old': [{'ip': '10.0.0.9', 'comments': MANAGED_COMMENT}]}
         self.syncer.sync()
         self.assert_no_mutations()
 
@@ -634,6 +737,59 @@ class TestSyncSafety(SyncTestBase):
         sync_state.dhcp_source = 'KEA'
         self.syncer.sync()
         self.assertEqual(sync_state.dhcp_source, 'none')
+
+
+class TestRun(SyncTestBase):
+
+    def run_exit_code(self, **kwargs):
+        with patch.dict('os.environ', ENV), patch.object(self.syncer, 'initialize'), \
+             self.assertRaises(SystemExit) as ctx:
+            self.syncer.run(**kwargs)
+        return ctx.exception.code
+
+    def test_exit_codes(self):
+        for ok, code in ((True, 0), (False, 1)):
+            with patch.object(self.syncer, 'sync', return_value=ok):
+                self.assertEqual(self.run_exit_code(once=True), code)
+        with patch.object(self.syncer, 'validate_config', side_effect=ValueError('x')):
+            self.assertEqual(self.run_exit_code(), 1)
+
+    def test_loop_waits_a_minute_after_failure(self):
+        self.syncer._stop = MagicMock()
+        self.syncer._stop.is_set.side_effect = [False, False, True]
+        with patch.dict('os.environ', ENV), patch.object(self.syncer, 'initialize'), patch('sync.signal.signal'), \
+             patch.object(self.syncer, 'sync', side_effect=[True, False]):
+            self.syncer.run()
+        self.assertEqual([c.args[0] for c in self.syncer._stop.wait.call_args_list], [300, 60])
+
+
+class TestTechnitiumWire(unittest.TestCase):
+
+    def call(self, reply, method, *args, **kwargs):
+        api = TechnitiumAPI('http://technitium.test', 'tok')
+        response = make_response(200)
+        response._content = json.dumps(reply).encode()
+        with patch.object(api.session, 'post', return_value=response) as mock_post:
+            return getattr(api, method)(*args, **kwargs), mock_post.call_args
+
+    def test_records_request_lists_zone_with_token(self):
+        records = [{'type': 'A', 'name': 'NAS.Home.Arpa', 'rData': {'ipAddress': '10.0.0.1'}}]
+        result, call = self.call({'status': 'ok', 'response': {'records': records}}, 'get_a_records', 'home.arpa')
+        self.assertEqual(result, {'nas': [{'ip': '10.0.0.1', 'comments': ''}]})
+        self.assertEqual(call.kwargs['data'],
+                         {'zone': 'home.arpa', 'domain': 'home.arpa', 'listZone': 'true', 'token': 'tok'})
+
+    def test_add_results(self):
+        for message, expected in (('Cannot add record: record already exists.', True), ('Access was denied.', False)):
+            result, _ = self.call({'status': 'error', 'errorMessage': message},
+                                  'add_record', 'home.arpa', 'nas', 'A', '10.0.0.1')
+            self.assertEqual(result, expected)
+
+    def test_create_zone(self):
+        for status, expected in (('ok', True), ('error', False)):
+            result, call = self.call({'status': status}, 'create_zone', 'home.arpa')
+            self.assertEqual(result, expected)
+            self.assertEqual(call.kwargs['data']['type'], 'Primary')
 
 
 class TestDashboard(unittest.TestCase):
@@ -675,7 +831,7 @@ class TestLogBuffer(unittest.TestCase):
             buffer.handle(logging.makeLogRecord({'msg': f'm{i}', 'levelname': 'INFO', 'levelno': logging.INFO}))
         logs = buffer.get_logs()
         self.assertEqual([entry['message'] for entry in logs], ['m4', 'm3', 'm2'])
-        self.assertRegex(logs[0]['time'], r'^\d\d:\d\d:\d\d$')
+        self.assertEqual(datetime.fromisoformat(logs[0]['time']).utcoffset(), timedelta(0))
 
     def test_exception_text_included(self):
         buffer = LogBuffer()

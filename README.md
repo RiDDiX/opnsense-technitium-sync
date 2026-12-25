@@ -56,15 +56,17 @@ All config is done via environment variables. Copy `.env.example` to `.env`:
 | `DNS_ZONE` | `home.arpa` | Target DNS zone |
 | `SYNC_INTERVAL_MINUTES` | `5` | How often to sync |
 | `LOG_LEVEL` | `INFO` | `DEBUG` / `INFO` / `WARNING` |
-| `STATIC_ENTRIES` | - | Manual entries, e.g. `printer=192.168.1.50,nas=192.168.1.10` |
+| `STATIC_ENTRIES` | - | Manual entries, e.g. `printer=192.168.1.50,nas=192.168.1.10`. Names are used as typed, so `*`, `@` (the zone itself) and `grafana.apps` work too |
 | `DASHBOARD_ENABLED` | `true` | Built-in status dashboard |
 | `DASHBOARD_PORT` | `8099` | Dashboard port |
+
+If the container uses Technitium as its DNS server, put IP addresses in both URLs. Technitium answers for the whole `DNS_ZONE`, so names like `opnsense.home.arpa` only resolve there once you add records for them.
 
 ## API Permissions
 
 ### OPNsense
 
-You need an API key with **read-only** access to DHCP data.
+You need OPNsense 25.1 or newer and an API key that can read the DHCP data.
 
 **Create a dedicated user:**
 
@@ -74,26 +76,27 @@ You need an API key with **read-only** access to DHCP data.
 
 | Privilege | Purpose |
 |-----------|---------|
-| `XMLRPC Library` | Required for any API access |
-| `Status: DHCP Leases` | Read lease data (ISC/Dnsmasq) |
-| `Services: Kea DHCP` | Read KEA leases + reservations |
-| `Services: Unbound DNS` | Read host overrides (optional) |
+| `Services: DHCP: Kea(v4)` | Read KEA leases + reservations |
+| `Services: Dnsmasq DNS/DHCP: Settings` | Read Dnsmasq leases |
+| `Services: Unbound` | Read host overrides (`Services: Unbound (MVC)` before 26.1.8) |
+| `Status: DHCP leases` | Read ISC leases, up to 25.7 |
+| `Services: ISC DHCPv4: Leases` | Read ISC leases, 26.1 and newer with the ISC plugin |
+| `System: Deny config write` | Blocks almost all changes to the settings. The key can still stop these services, so keep it secret |
 
-If you're not sure which DHCP server you're running, just grant all three. The tool figures it out automatically.
+Grant every one that your OPNsense lists, even for services you don't use. The tool asks all of them, and a missing privilege (403) stops the sync, so that missing data never deletes records.
 
 **Generate the key:**
 
-1. **System > Access > Users** → click on the user
-2. Scroll to **API keys** → click **+**
-3. Download the key file — it contains the key and secret for your `.env`
+1. **System > Access > Users** → click **Create and download API key for this user** in the user's row
+2. The downloaded file contains the key and secret for your `.env`
 
 ### Technitium DNS
 
-You need an API token with read/write access to manage zones and records.
+You need Technitium 11 or newer and an API token with read/write access to manage zones and records.
 
 1. Open Technitium admin panel (`http://<ip>:5380`)
 2. Go to **Administration** → **Sessions**
-3. Click **Create API Token**, name it something like `opnsense-sync`
+3. Click **Create Token**, name it something like `opnsense-sync`
 4. Copy the token into your `.env`
 
 The token needs access to these endpoints:
@@ -155,7 +158,18 @@ Every `SYNC_INTERVAL_MINUTES` the script:
 3. Diffs against existing Technitium records
 4. Adds/updates/deletes as needed
 
-**Safe deletion:** Only records tagged with the `managed-by:opnsense-sync` comment are eligible for deletion. Manually created records in Technitium are never updated or deleted. If the OPNsense fetch returns empty (e.g. API down), all deletions are skipped as a fail-safe.
+**Safe deletion:** Only records tagged with the `managed-by:opnsense-sync` comment are eligible for deletion. Manually created records in Technitium are never updated or deleted. If OPNsense returns no DHCP leases (e.g. API down or the DHCP server is restarting), all deletions are skipped as a fail-safe. Without any DHCP leases, old records stay until you delete them yourself.
+
+## Upgrading
+
+Updating an install from 2026? Check these points once:
+
+- **OPNsense privileges:** the [list](#opnsense) has changed. Remove `XMLRPC Library`, it lets the key change the firewall config.
+- **`TECHNITIUM_URL`:** use the final address. The token is now sent as POST data, which gets lost if a proxy redirects (301/302).
+- **`OPNSENSE_VERIFY_SSL`:** `1`, `yes` and `on` now work like `true`. Set `false` if your cert is self-signed.
+- **`STATIC_ENTRIES`:** names are used as typed now: `printer.lan` makes `printer.lan.home.arpa` (was `printer.home.arpa`), `my_nas` makes `my_nas.home.arpa` (was `my-nas.home.arpa`). The old names are deleted. Names with spaces, umlauts or quotes are skipped with a warning.
+- **Names that disappear:** host overrides from another domain or with a dot in the host name (`grafana.apps`) are no longer copied, nor are KEA reservations without a hostname or of a switched-off KEA. Put the ones you still need into `STATIC_ENTRIES`.
+- **`www`, `mail`, `ns`, `@`:** records the tool created for these names are now deleted too once the host is gone.
 
 ## Tests
 
@@ -170,9 +184,11 @@ python -m unittest test_sync
 
 **401 Unauthorized** — Double-check key/secret in `.env`.
 
-**404 on DHCP endpoints** — You might be running a different DHCP backend than expected. The tool tries KEA → Dnsmasq → ISC in order.
+**403 Forbidden** — The API user lacks a privilege. The log names the endpoint, see [API Permissions](#opnsense).
 
-**"Domain does not belong to zone"** — Make sure `DNS_ZONE` matches what's configured in Technitium.
+**404 on DHCP endpoints** — Normal for services your OPNsense doesn't have.
+
+**"... does not belong to the zone"** — Technitium has a separate zone for this name, e.g. `apps.home.arpa` for the static entry `grafana.apps`. Add the record there by hand.
 
 **SSL errors** — Set `OPNSENSE_VERIFY_SSL=false` for self-signed certs.
 

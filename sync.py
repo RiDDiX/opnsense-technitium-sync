@@ -10,7 +10,6 @@ import logging
 import argparse
 import ipaddress
 import threading
-import urllib.parse
 from collections import deque
 from datetime import datetime, timezone
 from typing import Dict, List, Optional
@@ -26,8 +25,6 @@ logging.basicConfig(
     level=logging.INFO,
     format='%(asctime)s - %(levelname)s - %(message)s'
 )
-# urllib3 logs full request URLs (incl. Technitium token) at DEBUG
-logging.getLogger('urllib3').setLevel(logging.WARNING)
 log = logging.getLogger(__name__)
 
 
@@ -123,7 +120,7 @@ class LogBuffer(logging.Handler):
         if record.exc_info:
             message += '\n' + self.formatter.formatException(record.exc_info)
         entry = {
-            'time': self.formatter.formatTime(record, '%H:%M:%S'),
+            'time': datetime.fromtimestamp(record.created, timezone.utc).isoformat(),
             'level': record.levelname,
             'message': message,
         }
@@ -192,8 +189,8 @@ class OPNsenseAPI:
     def discover_endpoints(self):
         endpoints = [
             # KEA
-            ("GET",  "/api/kea/leases/search"),
-            ("POST", "/api/kea/leases/search"),
+            ("GET",  "/api/kea/leases4/search"),
+            ("POST", "/api/kea/leases4/search"),
             ("GET",  "/api/kea/dhcpv4/search_reservation"),
             ("POST", "/api/kea/dhcpv4/search_reservation"),
             ("GET",  "/api/kea/dhcpv4/search_subnet"),
@@ -205,11 +202,11 @@ class OPNsenseAPI:
             ("POST", "/api/dnsmasq/leases/search"),
             ("GET",  "/api/dnsmasq/settings/get"),
             # ISC DHCP (legacy)
-            ("GET",  "/api/dhcpd/leases/searchLease"),
-            ("POST", "/api/dhcpd/leases/searchLease"),
+            ("GET",  "/api/dhcpv4/leases/searchLease"),
+            ("POST", "/api/dhcpv4/leases/searchLease"),
             # Unbound DNS (host overrides)
-            ("GET",  "/api/unbound/settings/searchHostOverride"),
-            ("POST", "/api/unbound/settings/searchHostOverride"),
+            ("GET",  "/api/unbound/settings/search_host_override"),
+            ("POST", "/api/unbound/settings/search_host_override"),
         ]
         
         log.info("=== API Endpoint Discovery ===")
@@ -246,27 +243,16 @@ class OPNsenseAPI:
         log.info("=== Discovery Ende ===")
     
     def get_dhcp_leases(self) -> List[DnsEntry]:
-        entries = self._get_kea_leases()
-        if entries:
-            self._last_dhcp_source = "KEA"
-            return entries
-        
-        entries = self._get_dnsmasq_leases()
-        if entries:
-            self._last_dhcp_source = "Dnsmasq"
-            return entries
-        
-        entries = self._get_isc_leases()
-        if entries:
-            self._last_dhcp_source = "ISC"
-            return entries
-        
-        self._last_dhcp_source = "none"
-        log.warning("Keine DHCP-Leases gefunden (KEA/Dnsmasq/ISC)")
-        return []
+        # they can run side by side on different interfaces
+        kea, dnsmasq, isc = self._get_kea_leases(), self._get_dnsmasq_leases(), self._get_isc_leases()
+        found = [name for name, entries in (("KEA", kea), ("Dnsmasq", dnsmasq), ("ISC", isc)) if entries]
+        self._last_dhcp_source = " + ".join(found) or "none"
+        if not found:
+            log.warning("Keine DHCP-Leases gefunden (KEA/Dnsmasq/ISC)")
+        return isc + dnsmasq + kea
     
     def _get_kea_leases(self) -> List[DnsEntry]:
-        data = self._try_endpoint("/api/kea/leases/search")
+        data = self._try_endpoint("/api/kea/leases4/search")
         if data is None:
             return []
         
@@ -278,10 +264,6 @@ class OPNsenseAPI:
         for lease in rows:
             ip = self._extract_field(lease, ['address', 'ip_address', 'ip-address'])
             hostname = self._extract_field(lease, ['hostname', 'client_hostname', 'client-hostname'])
-            
-            state = str(lease.get('state', '')).lower()
-            if state in ['expired', 'declined', 'released']:
-                continue
             
             entry = self._build_entry(hostname, ip)
             if entry:
@@ -314,16 +296,13 @@ class OPNsenseAPI:
         return entries
     
     def _get_isc_leases(self) -> List[DnsEntry]:
-        data = self._try_endpoint("/api/dhcpd/leases/searchLease")
+        data = self._try_endpoint("/api/dhcpv4/leases/searchLease")
         if data is None:
             return []
         
         rows = self._extract_rows(data)
         entries = []
         for lease in rows:
-            if lease.get('online') != 'online':
-                continue
-            
             ip = self._extract_field(lease, ['address'])
             hostname = self._extract_field(lease, ['hostname'])
             
@@ -338,8 +317,10 @@ class OPNsenseAPI:
     def get_static_mappings(self) -> List[DnsEntry]:
         entries = []
         
-        kea = self._get_kea_reservations()
-        entries.extend(kea)
+        # reservations stay in the config when Kea is switched off
+        kea = (self._get("/api/kea/dhcpv4/get") or {}).get('dhcpv4', {}).get('general', {})
+        if kea.get('enabled') != '0':
+            entries.extend(self._get_kea_reservations())
         
         unbound = self._get_unbound_host_overrides()
         entries.extend(unbound)
@@ -371,7 +352,7 @@ class OPNsenseAPI:
         return entries
     
     def _get_unbound_host_overrides(self) -> List[DnsEntry]:
-        data = self._try_endpoint("/api/unbound/settings/searchHostOverride")
+        data = self._try_endpoint("/api/unbound/settings/search_host_override")
         if data is None:
             return []
         
@@ -384,12 +365,16 @@ class OPNsenseAPI:
             if str(row.get('enabled', '1')) == '0':
                 continue
             rr = str(row.get('rr', '')).upper()
-            if rr and rr != 'A':
+            # up to 25.1 OPNsense sends 'A (IPv4 address)'
+            if rr and rr.split(' ')[0] != 'A':
                 log.debug(f"Überspringe Host Override mit Typ {rr}: {row.get('hostname', '')}")
                 continue
             ip = self._extract_field(row, ['server', 'ip', 'address'])
             hostname = self._extract_field(row, ['hostname', 'host', 'name'])
             domain = self._extract_field(row, ['domain', 'zone'])
+            # a dot in the name means a sub-domain, not a host in this zone
+            if '.' in hostname:
+                continue
             
             entry = self._build_entry(hostname, ip, domain)
             if entry:
@@ -401,11 +386,11 @@ class OPNsenseAPI:
     
     @staticmethod
     def _extract_rows(data: Dict) -> List[Dict]:
-        if isinstance(data, list):
-            return data
-        if isinstance(data, dict):
-            return data.get('rows', []) or data.get('leases', []) or []
-        return []
+        # OPNsense also lists old leases of a DHCP server that is switched off; 0 = lease never ends
+        rows = [r for r in data.get('rows') or [] if not 0 < int(r.get('expire') or 0) < time.time()]
+        # sync() keeps the last entry per host name: newest lease last, reserved hosts after all others
+        return sorted(rows, key=lambda r: (r.get('is_reserved') not in (None, '', '0', []) or r.get('type') == 'static',
+                                           int(r.get('expire') or 0) - int(r.get('valid_lifetime') or 0), r.get('starts') or ''))
     
     @staticmethod
     def _extract_field(row: Dict, keys: List[str]) -> str:
@@ -422,10 +407,8 @@ class OPNsenseAPI:
     
     @staticmethod
     def _build_entry(hostname: str, ip: str, zone: str = '') -> Optional[DnsEntry]:
-        if not hostname or hostname == '*':
-            return None
-        if not valid_ipv4(ip):
-            log.warning(f"Ungültige IPv4-Adresse für {hostname}: '{ip}', übersprungen")
+        # IPv6 leases and hosts without a fixed address are normal, no warning
+        if not hostname or hostname == '*' or not valid_ipv4(ip):
             return None
         hostname = OPNsenseAPI._sanitize_hostname(hostname)
         if not hostname:
@@ -440,41 +423,28 @@ class TechnitiumAPI:
         self._stop = stop
         self.session = requests.Session()
     
-    def _mask(self, text: str) -> str:
-        for secret in (self.token, urllib.parse.quote(self.token, safe=''), urllib.parse.quote_plus(self.token)):
-            if secret:
-                text = text.replace(secret, '***')
-        return text
-    
     def _api_call(self, path: str, params: Optional[Dict] = None, retries: int = 3) -> Dict:
         url = f"{self.base_url}/api{path}"
         params = {**(params or {}), 'token': self.token}
         
         for attempt in range(retries):
             try:
-                response = self.session.get(url, params=params, timeout=REQUEST_TIMEOUT)
+                response = self.session.post(url, data=params, timeout=REQUEST_TIMEOUT)
                 response.raise_for_status()
                 return response.json()
             except (requests.exceptions.RequestException, ValueError) as e:
-                err_msg = self._mask(str(e))
                 failed = getattr(e, 'response', None)
                 if failed is not None and failed.status_code < 500:
-                    raise TechnitiumError(f"Technitium API Fehler: {err_msg}") from None
+                    raise TechnitiumError(f"Technitium API Fehler: {e}") from None
                 if attempt < retries - 1:
                     wait = 2 ** attempt
-                    log.warning(f"Technitium API Fehler (Versuch {attempt + 1}/{retries}): {err_msg}, retry in {wait}s")
+                    log.warning(f"Technitium API Fehler (Versuch {attempt + 1}/{retries}): {e}, retry in {wait}s")
                     if self._stop is None:
                         time.sleep(wait)
                     elif self._stop.wait(wait):
                         raise TechnitiumError("Abbruch angefordert")
                 else:
-                    raise TechnitiumError(f"Technitium API Fehler nach {retries} Versuchen: {err_msg}") from None
-    
-    def _api_write(self, path: str, params: Dict) -> Dict:
-        try:
-            return self._api_call(path, params)
-        except TechnitiumError as e:
-            return {'status': 'error', 'errorMessage': str(e)}
+                    raise TechnitiumError(f"Technitium API Fehler nach {retries} Versuchen: {e}") from None
     
     def list_zones(self) -> List[Dict]:
         result = self._api_call('/zones/list')
@@ -491,7 +461,7 @@ class TechnitiumAPI:
             'zone': zone_name,
             'type': 'Primary'
         }
-        result = self._api_write('/zones/create', params)
+        result = self._api_call('/zones/create', params)
         
         if result.get('status') == 'ok':
             log.info(f"Zone {zone_name} erstellt")
@@ -514,10 +484,11 @@ class TechnitiumAPI:
         zone_suffix = '.' + zone_name
         
         for record in records:
-            if record.get('type') != 'A':
+            if record.get('type') not in ('A', 'CNAME'):
                 continue
             name = record.get('name', '').lower()
-            ip = record.get('rData', {}).get('ipAddress', '')
+            rdata = record.get('rData', {})
+            ip = rdata.get('ipAddress') or rdata.get('cname')
             if not ip:
                 continue
             
@@ -551,7 +522,7 @@ class TechnitiumAPI:
         if comments:
             params['comments'] = comments
         
-        result = self._api_write('/zones/records/add', params)
+        result = self._api_call('/zones/records/add', params)
         
         if result.get('status') == 'ok':
             log.debug(f"Record hinzugefügt: {name}.{zone_name} -> {value}")
@@ -579,7 +550,7 @@ class TechnitiumAPI:
         if value:
             params['ipAddress'] = value
         
-        result = self._api_write('/zones/records/delete', params)
+        result = self._api_call('/zones/records/delete', params)
         
         if result.get('status') == 'ok':
             log.debug(f"Record gelöscht: {name}.{zone_name}")
@@ -608,15 +579,12 @@ class TechnitiumAPI:
         }
         if comments:
             params['comments'] = comments
-        result = self._api_write('/zones/records/update', params)
+        result = self._api_call('/zones/records/update', params)
         if result.get('status') == 'ok':
             log.debug(f"Record aktualisiert: {name}.{zone_name} -> {new_value}")
             return True
-        log.warning(f"Update API fehlgeschlagen, fallback zu delete+add: {result.get('errorMessage', '')}")
-        
-        if not self.delete_record(zone_name, name, record_type, old_value):
-            return False
-        return self.add_record(zone_name, name, record_type, new_value, ttl, comments)
+        log.error(f"Konnte Record nicht aktualisieren: {result.get('errorMessage', '')}")
+        return False
 
 
 class DNSSync:
@@ -624,7 +592,7 @@ class DNSSync:
         self.opnsense_url = os.getenv('OPNSENSE_URL', 'https://opnsense.home.arpa')
         self.opnsense_key = os.getenv('OPNSENSE_API_KEY', '')
         self.opnsense_secret = os.getenv('OPNSENSE_API_SECRET', '')
-        self.opnsense_verify_ssl = os.getenv('OPNSENSE_VERIFY_SSL', 'false').lower() == 'true'
+        self.opnsense_verify_ssl = os.getenv('OPNSENSE_VERIFY_SSL', 'false').strip().lower() in ('true', '1', 'yes', 'on')
         self.technitium_url = os.getenv('TECHNITIUM_URL', 'http://technitium.home.arpa:5380')
         self.technitium_token = os.getenv('TECHNITIUM_TOKEN', '')
         self.dns_zone = os.getenv('DNS_ZONE', 'home.arpa').strip().strip('.').lower()
@@ -684,13 +652,14 @@ class DNSSync:
         if not self.static_entries_str:
             return entries
         
-        for entry in self.static_entries_str.split(','):
-            entry = entry.strip()
-            if '=' in entry:
-                hostname, ip = entry.split('=', 1)
-                dns_entry = OPNsenseAPI._build_entry(hostname.strip(), ip.strip())
-                if dns_entry:
-                    entries.append(dns_entry)
+        for entry in filter(str.strip, self.static_entries_str.split(',')):
+            hostname, _, ip = (x.strip().lower() for x in entry.partition('='))
+            # typed by the user: *, @ and sub-domain names stay as they are
+            hostname = hostname.rstrip('.').removesuffix('.' + self.dns_zone).lstrip('.')
+            if not re.fullmatch(r'[a-z0-9_.*@-]+', hostname) or not valid_ipv4(ip):
+                log.warning(f"STATIC_ENTRIES: '{entry}' ignoriert, erwartet hostname=ip")
+                continue
+            entries.append(DnsEntry(hostname, ip, ''))
         
         return entries
     
@@ -699,7 +668,8 @@ class DNSSync:
         
         try:
             self.opnsense.endpoint_reached = False
-            dhcp_entries = self.opnsense.get_dhcp_leases()
+            # wpad: a client must not become the web proxy (CERT VU#598349)
+            dhcp_entries = [e for e in self.opnsense.get_dhcp_leases() if e.hostname != 'wpad']
             static_mappings = self.opnsense.get_static_mappings()
             manual_entries = self.parse_static_entries()
             
@@ -746,7 +716,7 @@ class DNSSync:
                     raise TechnitiumError(f"Zone {self.dns_zone} konnte nicht angelegt werden")
             
             current_records = self.technitium.get_a_records(self.dns_zone)
-            log.info(f"Technitium: {len(current_records)} existierende A-Records")
+            log.info(f"Technitium: {len(current_records)} existierende Records")
             
             multi_records = {h for h, recs in current_records.items() if len(recs) > 1}
             for hostname in sorted(multi_records):
@@ -766,40 +736,41 @@ class DNSSync:
                     if MANAGED_COMMENT not in rec.get('comments', ''):
                         log.warning(f"Record {hostname}.{self.dns_zone} nicht verwaltet, übersprungen")
                         continue
-                    to_update.append((hostname, ip, rec['ip']))
+                    to_update.append((hostname, ip, rec))
             
-            if fetch_empty:
-                log.warning("OPNsense-Abfrage leer, überspringe Löschungen")
+            if not dhcp_entries:
+                log.warning("Keine DHCP-Leases, überspringe Löschungen")
             else:
                 for hostname, rec in current.items():
                     if hostname in desired_records:
-                        continue
-                    if hostname in ('@', 'ns', 'www', 'mail'):
                         continue
                     if MANAGED_COMMENT not in rec.get('comments', ''):
                         log.debug(f"Überspringe fremden Record: {hostname}.{self.dns_zone} (kein Managed-Marker)")
                         continue
                     to_delete.append((hostname, rec['ip']))
             
-            errors = 0
+            added = updated = deleted = 0
             
             for hostname, ip in to_add:
                 log.info(f"Hinzufügen: {hostname}.{self.dns_zone} -> {ip}")
-                if not self.technitium.add_record(self.dns_zone, hostname, 'A', ip, comments=MANAGED_COMMENT):
-                    errors += 1
+                if self.technitium.add_record(self.dns_zone, hostname, 'A', ip, comments=MANAGED_COMMENT):
+                    current[hostname] = {'ip': ip}
+                    added += 1
             
-            for hostname, new_ip, old_ip in to_update:
+            for hostname, new_ip, rec in to_update:
                 log.info(f"Aktualisieren: {hostname}.{self.dns_zone} -> {new_ip}")
-                if not self.technitium.update_record(self.dns_zone, hostname, 'A', new_ip, old_value=old_ip, comments=MANAGED_COMMENT):
-                    errors += 1
+                if self.technitium.update_record(self.dns_zone, hostname, 'A', new_ip, old_value=rec['ip'], comments=rec['comments']):
+                    current[hostname] = {'ip': new_ip}
+                    updated += 1
             
             for hostname, ip in to_delete:
                 log.info(f"Löschen: {hostname}.{self.dns_zone} ({ip})")
-                if not self.technitium.delete_record(self.dns_zone, hostname, 'A', ip):
-                    errors += 1
+                if self.technitium.delete_record(self.dns_zone, hostname, 'A', ip):
+                    deleted += 1
             
-            deleted_count = len(to_delete)
-            log.info(f"Sync complete: +{len(to_add)} ~{len(to_update)} -{deleted_count}" + (f" ({errors} Fehler)" if errors else ""))
+            errors = len(to_add) + len(to_update) + len(to_delete) - added - updated - deleted
+            synced = [e for e in entries if e.hostname in current and current[e.hostname]['ip'] == e.ip]
+            log.info(f"Sync complete: +{added} ~{updated} -{deleted}" + (f" ({errors} Fehler)" if errors else ""))
             
             with sync_state._lock:
                 sync_state.last_sync = datetime.now(timezone.utc).isoformat()
@@ -810,12 +781,12 @@ class DNSSync:
                     sync_state.last_error = f"{errors} Records fehlgeschlagen"
                 else:
                     sync_state.last_error = None
-                sync_state.records_added = len(to_add)
-                sync_state.records_updated = len(to_update)
-                sync_state.records_deleted = deleted_count
-                sync_state.total_records = len(entries)
+                sync_state.records_added = added
+                sync_state.records_updated = updated
+                sync_state.records_deleted = deleted
+                sync_state.total_records = len(synced)
                 sync_state.current_entries = sorted(
-                    [{'hostname': e.hostname, 'ip': e.ip, 'fqdn': f"{e.hostname}.{self.dns_zone}"} for e in entries],
+                    [{'hostname': e.hostname, 'ip': e.ip, 'fqdn': f"{e.hostname}.{self.dns_zone}"} for e in synced],
                     key=lambda x: x['hostname']
                 )
             
@@ -1263,9 +1234,9 @@ def get_dashboard_html():
             }
             container.innerHTML = filtered.map(l => {
                 const badge = LEVEL_BADGE[l.level] || LEVEL_BADGE['INFO'];
-                const ts = l.time || '';
+                const ts = formatTime(l.time);
                 return `<div class="log-line flex items-start gap-2 px-2 py-0.5 rounded hover:bg-slate-800/40">
-                    <span class="shrink-0 text-[9px] text-slate-600 font-mono w-16 text-right pt-0.5">${esc(ts)}</span>
+                    <span class="shrink-0 text-[9px] text-slate-600 font-mono w-20 text-right pt-0.5">${esc(ts)}</span>
                     <span class="shrink-0 px-1.5 py-0 rounded text-[9px] font-medium ${badge}">${l.level.slice(0,4)}</span>
                     <span class="break-all text-slate-300">${esc(l.message)}</span>
                 </div>`;
@@ -1340,6 +1311,8 @@ def get_dashboard_html():
                 console.error('Refresh error:', err);
                 connected = false;
                 document.getElementById('connection-error').classList.remove('hidden');
+                uptimeStart = null;
+                updateBadge({});
             }
             countdownSec = REFRESH_MS / 1000;
         }
@@ -1347,7 +1320,7 @@ def get_dashboard_html():
         setInterval(() => {
             countdownSec = Math.max(0, countdownSec - 1);
             document.getElementById('countdown').textContent = countdownSec;
-            if (uptimeStart) document.getElementById('uptime').textContent = formatUptime(uptimeStart);
+            document.getElementById('uptime').textContent = formatUptime(uptimeStart);
         }, 1000);
 
         refresh();
