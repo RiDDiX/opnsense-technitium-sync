@@ -25,7 +25,7 @@ services:
     image: ghcr.io/riddix/opnsense-technitium-sync:latest
     container_name: opnsense-technitium-sync
     ports:
-      - "8099:8099"
+      - "${DASHBOARD_PORT:-8099}:${DASHBOARD_PORT:-8099}"
     env_file:
       - .env
     restart: unless-stopped
@@ -38,7 +38,7 @@ git clone https://github.com/RiDDiX/opnsense-technitium-sync.git
 cd opnsense-technitium-sync
 cp .env.example .env
 # edit .env
-docker-compose up -d
+docker compose up -d
 ```
 
 ## Configuration
@@ -121,7 +121,7 @@ There's a built-in web dashboard at `http://<host>:8099` that shows:
 - Searchable table of all synced DNS records
 - Live log viewer with level filter
 
-It's read-only and refreshes every 15 seconds. Disable with `DASHBOARD_ENABLED=false`.
+It's read-only and refreshes every 15 seconds. Disable with `DASHBOARD_ENABLED=false`. This also turns off `/health`, so the container then always reports healthy.
 
 The dashboard has no authentication and binds to all interfaces, so only expose it on a trusted network.
 
@@ -133,13 +133,13 @@ Note: The dashboard loads Tailwind CSS from CDN, so the browser needs internet a
 
 ```bash
 # view logs
-docker-compose logs -f
+docker compose logs -f
 
 # manual one-time sync
-docker-compose exec dns-sync python sync.py --once
+docker compose exec dns-sync python sync.py --once
 
 # debug: check which OPNsense API endpoints are available
-docker-compose exec dns-sync python sync.py --discover
+docker compose exec dns-sync python sync.py --discover
 ```
 
 The `--discover` flag is useful when no leases show up — it tests all known DHCP endpoints and shows which ones respond.
@@ -169,6 +169,8 @@ Updating an install from 2026? Check these points once:
 - **`OPNSENSE_VERIFY_SSL`:** `1`, `yes` and `on` now work like `true`. Set `false` if your cert is self-signed.
 - **`STATIC_ENTRIES`:** names are used as typed now: `printer.lan` makes `printer.lan.home.arpa` (was `printer.home.arpa`), `my_nas` makes `my_nas.home.arpa` (was `my-nas.home.arpa`). The old names are deleted. Names with spaces, umlauts or quotes are skipped with a warning.
 - **Names that disappear:** host overrides from another domain or with a dot in the host name (`grafana.apps`) are no longer copied, nor are KEA reservations without a hostname or of a switched-off KEA. Put the ones you still need into `STATIC_ENTRIES`.
+- **`command:` or `entrypoint:` in your compose file:** arguments now reach `sync.py`, so `python sync.py` has to go. `entrypoint.sh` no longer exists.
+- **User:** the container runs as `nobody`. With host networking, `DASHBOARD_PORT` has to be 1024 or higher.
 - **`www`, `mail`, `ns`, `@`:** records the tool created for these names are now deleted too once the host is gone.
 
 ## Tests
