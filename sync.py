@@ -4,7 +4,6 @@ import os
 import re
 import sys
 import time
-import json
 import signal
 import logging
 import argparse
@@ -86,26 +85,7 @@ class SyncState:
 
     def to_dict(self) -> Dict:
         with self._lock:
-            d = {
-                'last_sync': self.last_sync,
-                'last_sync_success': self.last_sync_success,
-                'next_sync': self.next_sync,
-                'sync_count': self.sync_count,
-                'error_count': self.error_count,
-                'last_error': self.last_error,
-                'records_added': self.records_added,
-                'records_updated': self.records_updated,
-                'records_deleted': self.records_deleted,
-                'total_records': self.total_records,
-                'current_entries': self.current_entries,
-                'dhcp_source': self.dhcp_source,
-                'opnsense_url': self.opnsense_url,
-                'technitium_url': self.technitium_url,
-                'dns_zone': self.dns_zone,
-                'sync_interval': self.sync_interval,
-                'uptime_start': self.uptime_start,
-            }
-        return d
+            return {k: v for k, v in vars(self).items() if k != '_lock'}
 
 
 class LogBuffer(logging.Handler):
@@ -139,11 +119,15 @@ logging.getLogger().addHandler(log_buffer)
 
 class OPNsenseAPI:
     SEARCH_BODY = {"current": 1, "rowCount": -1, "searchPhrase": "", "sort": {}}
+    # label, path, IP field
+    KEA = ("KEA Leases", "/api/kea/leases4/search", 'address')
+    DNSMASQ = ("Dnsmasq Leases", "/api/dnsmasq/leases/search", 'address')
+    ISC = ("ISC Leases", "/api/dhcpv4/leases/searchLease", 'address')
+    RESERVATIONS = ("KEA Reservations", "/api/kea/dhcpv4/search_reservation", 'ip_address')
+    OVERRIDES = ("Unbound Host Overrides", "/api/unbound/settings/search_host_override", 'server')
     
     def __init__(self, url: str, api_key: str, api_secret: str, verify_ssl: bool = False):
         self.base_url = url.rstrip('/')
-        self.api_key = api_key
-        self.api_secret = api_secret
         self.verify_ssl = verify_ssl
         self.session = requests.Session()
         self.session.auth = (api_key, api_secret)
@@ -153,18 +137,13 @@ class OPNsenseAPI:
             urllib3.disable_warnings(InsecureRequestWarning)
             log.warning("OPNsense SSL-Zertifikatsprüfung deaktiviert (OPNSENSE_VERIFY_SSL=false)")
 
-    def _request(self, method: str, path: str) -> Optional[Dict]:
-        url = f"{self.base_url}{path}"
+    def _request(self, method: str, path: str, body: Optional[Dict] = None) -> Optional[Dict]:
         try:
-            if method == "GET":
-                response = self.session.get(url, verify=self.verify_ssl, timeout=REQUEST_TIMEOUT)
-            else:
-                response = self.session.post(
-                    url, json=self.SEARCH_BODY, verify=self.verify_ssl, timeout=REQUEST_TIMEOUT
-                )
-            log.debug(f"{method} {path} -> {response.status_code}")
-            # 404: endpoint absent, 405: wrong method (_try_endpoint falls back to POST)
-            if response.status_code in (404, 405):
+            response = self.session.request(
+                method, f"{self.base_url}{path}", json=body, verify=self.verify_ssl, timeout=REQUEST_TIMEOUT
+            )
+            # 404: endpoint absent
+            if response.status_code == 404:
                 return None
             response.raise_for_status()
             data = response.json()
@@ -172,248 +151,68 @@ class OPNsenseAPI:
             return data
         except (requests.exceptions.RequestException, ValueError) as e:
             raise OPNsenseError(f"OPNsense {method} {path} fehlgeschlagen: {e}") from e
-
-    def _get(self, path: str) -> Optional[Dict]:
-        return self._request("GET", path)
-
-    def _post_search(self, path: str) -> Optional[Dict]:
-        return self._request("POST", path)
-
-    def _try_endpoint(self, path: str) -> Optional[Dict]:
-        data = self._get(path)
-        if data is not None:
-            return data
-        data = self._post_search(path)
-        return data
+    
+    def _rows(self, path: str) -> Optional[List[Dict]]:
+        data = self._request("POST", path, self.SEARCH_BODY)
+        if data is None:
+            return None
+        if 'rows' not in data:
+            raise OPNsenseError(f"OPNsense {path}: Antwort ohne 'rows'")
+        return data['rows']
     
     def discover_endpoints(self):
-        endpoints = [
-            # KEA
-            ("GET",  "/api/kea/leases4/search"),
-            ("POST", "/api/kea/leases4/search"),
-            ("GET",  "/api/kea/dhcpv4/search_reservation"),
-            ("POST", "/api/kea/dhcpv4/search_reservation"),
-            ("GET",  "/api/kea/dhcpv4/search_subnet"),
-            ("POST", "/api/kea/dhcpv4/search_subnet"),
-            ("GET",  "/api/kea/dhcpv4/get"),
-            ("GET",  "/api/kea/service/status"),
-            # Dnsmasq
-            ("GET",  "/api/dnsmasq/leases/search"),
-            ("POST", "/api/dnsmasq/leases/search"),
-            ("GET",  "/api/dnsmasq/settings/get"),
-            # ISC DHCP (legacy)
-            ("GET",  "/api/dhcpv4/leases/searchLease"),
-            ("POST", "/api/dhcpv4/leases/searchLease"),
-            # Unbound DNS (host overrides)
-            ("GET",  "/api/unbound/settings/search_host_override"),
-            ("POST", "/api/unbound/settings/search_host_override"),
-        ]
-        
-        log.info("=== API Endpoint Discovery ===")
-        for method, path in endpoints:
-            url = f"{self.base_url}{path}"
+        for _, path, _ in (self.KEA, self.DNSMASQ, self.ISC, self.RESERVATIONS, self.OVERRIDES):
             try:
-                if method == "GET":
-                    resp = self.session.get(url, verify=self.verify_ssl, timeout=10)
-                else:
-                    resp = self.session.post(url, json=self.SEARCH_BODY, verify=self.verify_ssl, timeout=10)
-                
-                status = resp.status_code
-                body_preview = ""
-                if status == 200:
-                    try:
-                        data = resp.json()
-                        if isinstance(data, dict):
-                            keys = list(data.keys())
-                            rows = data.get('rows', [])
-                            body_preview = f" keys={keys} rows={len(rows)}"
-                            if rows:
-                                body_preview += f" sample_keys={list(rows[0].keys())}"
-                        else:
-                            body_preview = f" type={type(data).__name__}"
-                    except Exception:
-                        body_preview = f" body={resp.text[:200]}"
-                
-                symbol = "✓" if status == 200 else "✗"
-                log.info(f"  {symbol} {method:4s} {path} -> {status}{body_preview}")
-                
-            except Exception as e:
-                log.info(f"  ✗ {method:4s} {path} -> Fehler: {e}")
-        
-        log.info("=== Discovery Ende ===")
+                rows = self._rows(path)
+            except OPNsenseError as e:
+                log.info(str(e))
+                continue
+            log.info(f"{path} -> " + ("404" if rows is None else f"{len(rows)} rows, keys={list(rows[0]) if rows else []}"))
+    
+    @staticmethod
+    def _usable(row: Dict) -> bool:
+        # OPNsense also lists old leases of a DHCP server that is switched off; 0 = lease never ends
+        if 0 < int(row.get('expire') or 0) < time.time():
+            return False
+        # only host overrides have these fields; up to 25.1 the type reads 'A (IPv4 address)'
+        return (str(row.get('enabled', '1')) != '0'
+                and str(row.get('rr') or 'A').split(' ')[0] == 'A'
+                # a dot in the name means a sub-domain, not a host in this zone
+                and not ('rr' in row and '.' in str(row.get('hostname'))))
+    
+    def _fetch(self, label: str, path: str, ip_field: str) -> List[DnsEntry]:
+        rows = [row for row in self._rows(path) or [] if self._usable(row)]
+        # sync() keeps the last entry per host name: newest lease last, reserved hosts after all others
+        rows.sort(key=lambda row: (row.get('is_reserved') not in (None, '', '0', []) or row.get('type') == 'static',
+                                   int(row.get('expire') or 0) - int(row.get('valid_lifetime') or 0), row.get('starts') or ''))
+        entries = []
+        for row in rows:
+            hostname = self._sanitize_hostname(str(row.get('hostname') or ''))
+            ip = str(row.get(ip_field) or '').strip()
+            # IPv6 leases and hosts without a fixed address are normal, no warning
+            if hostname and valid_ipv4(ip):
+                entries.append(DnsEntry(hostname, ip, str(row.get('domain') or '').strip().lower()))
+        if entries:
+            log.info(f"{label}: {len(entries)} Einträge")
+        return entries
     
     def get_dhcp_leases(self) -> List[DnsEntry]:
         # they can run side by side on different interfaces
-        kea, dnsmasq, isc = self._get_kea_leases(), self._get_dnsmasq_leases(), self._get_isc_leases()
+        kea, dnsmasq, isc = self._fetch(*self.KEA), self._fetch(*self.DNSMASQ), self._fetch(*self.ISC)
         found = [name for name, entries in (("KEA", kea), ("Dnsmasq", dnsmasq), ("ISC", isc)) if entries]
         self._last_dhcp_source = " + ".join(found) or "none"
-        if not found:
-            log.warning("Keine DHCP-Leases gefunden (KEA/Dnsmasq/ISC)")
         return isc + dnsmasq + kea
     
-    def _get_kea_leases(self) -> List[DnsEntry]:
-        data = self._try_endpoint("/api/kea/leases4/search")
-        if data is None:
-            return []
-        
-        rows = self._extract_rows(data)
-        if rows:
-            log.debug(f"KEA leases: {len(rows)} rows, sample: {json.dumps(rows[0], indent=2)}")
-        
-        entries = []
-        for lease in rows:
-            ip = self._extract_field(lease, ['address', 'ip_address', 'ip-address'])
-            hostname = self._extract_field(lease, ['hostname', 'client_hostname', 'client-hostname'])
-            
-            entry = self._build_entry(hostname, ip)
-            if entry:
-                entries.append(entry)
-        
-        if entries:
-            log.info(f"KEA Leases: {len(entries)} Einträge")
-        return entries
-    
-    def _get_dnsmasq_leases(self) -> List[DnsEntry]:
-        data = self._try_endpoint("/api/dnsmasq/leases/search")
-        if data is None:
-            return []
-        
-        rows = self._extract_rows(data)
-        if rows:
-            log.debug(f"Dnsmasq leases: {len(rows)} rows, sample: {json.dumps(rows[0], indent=2)}")
-        
-        entries = []
-        for lease in rows:
-            ip = self._extract_field(lease, ['address', 'ip', 'ip_address'])
-            hostname = self._extract_field(lease, ['hostname', 'client_hostname', 'host'])
-            
-            entry = self._build_entry(hostname, ip)
-            if entry:
-                entries.append(entry)
-        
-        if entries:
-            log.info(f"Dnsmasq Leases: {len(entries)} Einträge")
-        return entries
-    
-    def _get_isc_leases(self) -> List[DnsEntry]:
-        data = self._try_endpoint("/api/dhcpv4/leases/searchLease")
-        if data is None:
-            return []
-        
-        rows = self._extract_rows(data)
-        entries = []
-        for lease in rows:
-            ip = self._extract_field(lease, ['address'])
-            hostname = self._extract_field(lease, ['hostname'])
-            
-            entry = self._build_entry(hostname, ip)
-            if entry:
-                entries.append(entry)
-        
-        if entries:
-            log.info(f"ISC Leases: {len(entries)} Einträge")
-        return entries
-    
     def get_static_mappings(self) -> List[DnsEntry]:
-        entries = []
-        
         # reservations stay in the config when Kea is switched off
-        kea = (self._get("/api/kea/dhcpv4/get") or {}).get('dhcpv4', {}).get('general', {})
-        if kea.get('enabled') != '0':
-            entries.extend(self._get_kea_reservations())
-        
-        unbound = self._get_unbound_host_overrides()
-        entries.extend(unbound)
-        
-        if entries:
-            log.info(f"Statische Mappings: {len(entries)} gefunden")
-        return entries
-    
-    def _get_kea_reservations(self) -> List[DnsEntry]:
-        data = self._post_search("/api/kea/dhcpv4/search_reservation")
-        if data is None:
-            return []
-        
-        rows = self._extract_rows(data)
-        if rows:
-            log.debug(f"KEA reservations: {len(rows)} rows, sample: {json.dumps(rows[0], indent=2)}")
-        
-        entries = []
-        for res in rows:
-            ip = self._extract_field(res, ['ip_address', 'address', 'ip-address'])
-            hostname = self._extract_field(res, ['hostname', 'client_hostname'])
-            
-            entry = self._build_entry(hostname, ip)
-            if entry:
-                entries.append(entry)
-        
-        if entries:
-            log.info(f"KEA Reservations: {len(entries)} Einträge")
-        return entries
-    
-    def _get_unbound_host_overrides(self) -> List[DnsEntry]:
-        data = self._try_endpoint("/api/unbound/settings/search_host_override")
-        if data is None:
-            return []
-        
-        rows = self._extract_rows(data)
-        if rows:
-            log.debug(f"Unbound overrides: {len(rows)} rows, sample: {json.dumps(rows[0], indent=2)}")
-        
-        entries = []
-        for row in rows:
-            if str(row.get('enabled', '1')) == '0':
-                continue
-            rr = str(row.get('rr', '')).upper()
-            # up to 25.1 OPNsense sends 'A (IPv4 address)'
-            if rr and rr.split(' ')[0] != 'A':
-                log.debug(f"Überspringe Host Override mit Typ {rr}: {row.get('hostname', '')}")
-                continue
-            ip = self._extract_field(row, ['server', 'ip', 'address'])
-            hostname = self._extract_field(row, ['hostname', 'host', 'name'])
-            domain = self._extract_field(row, ['domain', 'zone'])
-            # a dot in the name means a sub-domain, not a host in this zone
-            if '.' in hostname:
-                continue
-            
-            entry = self._build_entry(hostname, ip, domain)
-            if entry:
-                entries.append(entry)
-        
-        if entries:
-            log.info(f"Unbound Host Overrides: {len(entries)} Einträge")
-        return entries
-    
-    @staticmethod
-    def _extract_rows(data: Dict) -> List[Dict]:
-        # OPNsense also lists old leases of a DHCP server that is switched off; 0 = lease never ends
-        rows = [r for r in data.get('rows') or [] if not 0 < int(r.get('expire') or 0) < time.time()]
-        # sync() keeps the last entry per host name: newest lease last, reserved hosts after all others
-        return sorted(rows, key=lambda r: (r.get('is_reserved') not in (None, '', '0', []) or r.get('type') == 'static',
-                                           int(r.get('expire') or 0) - int(r.get('valid_lifetime') or 0), r.get('starts') or ''))
-    
-    @staticmethod
-    def _extract_field(row: Dict, keys: List[str]) -> str:
-        for key in keys:
-            val = row.get(key, '')
-            if val:
-                return str(val).strip().lower()
-        return ''
+        kea = (self._request("GET", "/api/kea/dhcpv4/get") or {}).get('dhcpv4', {}).get('general', {})
+        reservations = [] if kea.get('enabled') == '0' else self._fetch(*self.RESERVATIONS)
+        return reservations + self._fetch(*self.OVERRIDES)
     
     @staticmethod
     def _sanitize_hostname(hostname: str) -> str:
         label = hostname.split('.')[0].lower()
         return re.sub(r'[^a-z0-9]+', '-', label)[:63].strip('-')
-    
-    @staticmethod
-    def _build_entry(hostname: str, ip: str, zone: str = '') -> Optional[DnsEntry]:
-        # IPv6 leases and hosts without a fixed address are normal, no warning
-        if not hostname or hostname == '*' or not valid_ipv4(ip):
-            return None
-        hostname = OPNsenseAPI._sanitize_hostname(hostname)
-        if not hostname:
-            return None
-        return DnsEntry(hostname=hostname, ip=ip, zone=zone)
 
 
 class TechnitiumAPI:
@@ -506,50 +305,36 @@ class TechnitiumAPI:
         
         return a_records
     
-    def add_record(self, zone_name: str, name: str, record_type: str, value: str, ttl: int = 300, comments: Optional[str] = None) -> bool:
-        if name and name != '@':
-            fqdn = f"{name}.{zone_name}"
-        else:
-            fqdn = zone_name
-        
+    def add_record(self, zone_name: str, name: str, ip: str) -> bool:
         params = {
             'zone': zone_name,
-            'domain': fqdn,
-            'type': record_type,
-            'ttl': ttl,
-            'ipAddress': value
+            'domain': zone_name if name == '@' else f"{name}.{zone_name}",
+            'type': 'A',
+            'ttl': 300,
+            'ipAddress': ip,
+            'comments': MANAGED_COMMENT
         }
-        if comments:
-            params['comments'] = comments
-        
         result = self._api_call('/zones/records/add', params)
         
         if result.get('status') == 'ok':
-            log.debug(f"Record hinzugefügt: {name}.{zone_name} -> {value}")
+            log.debug(f"Record hinzugefügt: {name}.{zone_name} -> {ip}")
             return True
         
         err = result.get('errorMessage', '')
         if 'already exists' in err:
-            log.debug(f"Record existiert bereits: {name}.{zone_name} -> {value}")
+            log.debug(f"Record existiert bereits: {name}.{zone_name} -> {ip}")
             return True
         
         log.error(f"Konnte Record nicht hinzufügen: {err}")
         return False
     
-    def delete_record(self, zone_name: str, name: str, record_type: str, value: Optional[str] = None) -> bool:
-        if name and name != '@':
-            fqdn = f"{name}.{zone_name}"
-        else:
-            fqdn = zone_name
-        
+    def delete_record(self, zone_name: str, name: str, ip: str) -> bool:
         params = {
             'zone': zone_name,
-            'domain': fqdn,
-            'type': record_type
+            'domain': zone_name if name == '@' else f"{name}.{zone_name}",
+            'type': 'A',
+            'ipAddress': ip
         }
-        if value:
-            params['ipAddress'] = value
-        
         result = self._api_call('/zones/records/delete', params)
         
         if result.get('status') == 'ok':
@@ -559,30 +344,22 @@ class TechnitiumAPI:
             log.error(f"Konnte Record nicht löschen: {result}")
             return False
     
-    def update_record(self, zone_name: str, name: str, record_type: str, new_value: str, old_value: Optional[str] = None, ttl: int = 300, comments: Optional[str] = None) -> bool:
-        if name and name != '@':
-            fqdn = f"{name}.{zone_name}"
-        else:
-            fqdn = zone_name
-        
-        if not old_value:
-            log.error(f"Update ohne alte IP nicht möglich: {name}.{zone_name}")
-            return False
-        
+    def update_record(self, zone_name: str, name: str, new_ip: str, old_ip: str, comments: str) -> bool:
         params = {
             'zone': zone_name,
-            'domain': fqdn,
-            'type': record_type,
-            'ipAddress': old_value,
-            'newIpAddress': new_value,
-            'ttl': ttl
+            'domain': zone_name if name == '@' else f"{name}.{zone_name}",
+            'type': 'A',
+            'ipAddress': old_ip,
+            'newIpAddress': new_ip,
+            'ttl': 300,
+            'comments': comments
         }
-        if comments:
-            params['comments'] = comments
         result = self._api_call('/zones/records/update', params)
+        
         if result.get('status') == 'ok':
-            log.debug(f"Record aktualisiert: {name}.{zone_name} -> {new_value}")
+            log.debug(f"Record aktualisiert: {name}.{zone_name} -> {new_ip}")
             return True
+        
         log.error(f"Konnte Record nicht aktualisieren: {result.get('errorMessage', '')}")
         return False
 
@@ -689,26 +466,8 @@ class DNSSync:
             entries = list(all_entries.values())
             log.info(f"Gesamt: {len(entries)} eindeutige Einträge")
             
-            fetch_empty = not dhcp_entries and not static_mappings
-            if fetch_empty and not self.opnsense.endpoint_reached:
+            if not self.opnsense.endpoint_reached:
                 raise OPNsenseError("Kein OPNsense-API-Endpunkt erreichbar (alle 404), OPNSENSE_URL prüfen")
-            
-            if not entries:
-                if fetch_empty:
-                    log.warning("Keine Einträge gefunden - OPNsense-Abfrage leer, überspringe Löschungen")
-                else:
-                    log.warning("Keine Einträge zu synchronisieren")
-                with sync_state._lock:
-                    sync_state.last_sync = datetime.now(timezone.utc).isoformat()
-                    sync_state.last_sync_success = True
-                    sync_state.sync_count += 1
-                    sync_state.last_error = None
-                    sync_state.records_added = 0
-                    sync_state.records_updated = 0
-                    sync_state.records_deleted = 0
-                    sync_state.total_records = 0
-                    sync_state.current_entries = []
-                return True
             
             if not self.technitium.zone_exists(self.dns_zone):
                 log.info(f"Zone {self.dns_zone} existiert nicht, erstelle...")
@@ -739,7 +498,7 @@ class DNSSync:
                     to_update.append((hostname, ip, rec))
             
             if not dhcp_entries:
-                log.warning("Keine DHCP-Leases, überspringe Löschungen")
+                log.warning("Keine DHCP-Leases gefunden (KEA/Dnsmasq/ISC), überspringe Löschungen")
             else:
                 for hostname, rec in current.items():
                     if hostname in desired_records:
@@ -753,19 +512,19 @@ class DNSSync:
             
             for hostname, ip in to_add:
                 log.info(f"Hinzufügen: {hostname}.{self.dns_zone} -> {ip}")
-                if self.technitium.add_record(self.dns_zone, hostname, 'A', ip, comments=MANAGED_COMMENT):
+                if self.technitium.add_record(self.dns_zone, hostname, ip):
                     current[hostname] = {'ip': ip}
                     added += 1
             
             for hostname, new_ip, rec in to_update:
                 log.info(f"Aktualisieren: {hostname}.{self.dns_zone} -> {new_ip}")
-                if self.technitium.update_record(self.dns_zone, hostname, 'A', new_ip, old_value=rec['ip'], comments=rec['comments']):
+                if self.technitium.update_record(self.dns_zone, hostname, new_ip, rec['ip'], rec['comments']):
                     current[hostname] = {'ip': new_ip}
                     updated += 1
             
             for hostname, ip in to_delete:
                 log.info(f"Löschen: {hostname}.{self.dns_zone} ({ip})")
-                if self.technitium.delete_record(self.dns_zone, hostname, 'A', ip):
+                if self.technitium.delete_record(self.dns_zone, hostname, ip):
                     deleted += 1
             
             errors = len(to_add) + len(to_update) + len(to_delete) - added - updated - deleted
@@ -819,7 +578,7 @@ class DNSSync:
         self.initialize()
         
         if discover:
-            logging.getLogger().setLevel(logging.DEBUG)
+            logging.getLogger().setLevel(logging.INFO)
             self.opnsense.discover_endpoints()
             sys.exit(0)
         
@@ -1165,22 +924,8 @@ def get_dashboard_html():
         }
 
         function sortEntries(entries) {
-            return [...entries].sort((a, b) => {
-                let va = (a[sortCol] || '').toLowerCase();
-                let vb = (b[sortCol] || '').toLowerCase();
-                if (sortCol === 'ip') {
-                    // numeric IP sort
-                    const na = va.split('.').map(Number);
-                    const nb = vb.split('.').map(Number);
-                    for (let i = 0; i < 4; i++) {
-                        if ((na[i]||0) !== (nb[i]||0)) return sortDir === 'asc' ? (na[i]||0) - (nb[i]||0) : (nb[i]||0) - (na[i]||0);
-                    }
-                    return 0;
-                }
-                if (va < vb) return sortDir === 'asc' ? -1 : 1;
-                if (va > vb) return sortDir === 'asc' ? 1 : -1;
-                return 0;
-            });
+            const dir = sortDir === 'asc' ? 1 : -1;
+            return [...entries].sort((a, b) => dir * a[sortCol].localeCompare(b[sortCol], 'en', { numeric: sortCol === 'ip' }));
         }
 
         function esc(str) {
